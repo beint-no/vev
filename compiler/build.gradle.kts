@@ -1,7 +1,7 @@
 plugins { `java-library`; application }
 dependencies {
     api(project(":cluster"))
-    implementation("org.postgresql:postgresql:42.7.14")
+    implementation("org.postgresql:postgresql:42.7.15")
     implementation("org.flywaydb:flyway-core:13.13.0")
     implementation("org.flywaydb:flyway-database-postgresql:13.13.0")
     testImplementation(platform("org.junit:junit-bom:6.1.3"))
