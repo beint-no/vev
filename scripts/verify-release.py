@@ -23,7 +23,7 @@ pluginManagement {{ repositories {{ maven {{ url = uri({repository_url}) }}; gra
 rootProject.name = "release-consumer"
 """)
     (consumer / "build.gradle.kts").write_text(f"""
-plugins {{ kotlin("jvm") version "2.5.0-RC2"; id("no.beint.vev") version "{version}"; application }}
+plugins {{ kotlin("jvm") version "2.5.0"; id("no.beint.vev") version "{version}"; application }}
 repositories {{ maven {{ url=uri({repository_url}) }}; mavenCentral() }}
 kotlin {{ jvmToolchain(27); compilerOptions {{ jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_27) }} }}
 dependencies {{ implementation("org.postgresql:postgresql:42.7.15"); implementation("no.beint.vev:compiler:{version}") }}

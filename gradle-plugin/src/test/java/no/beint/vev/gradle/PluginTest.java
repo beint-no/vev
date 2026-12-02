@@ -32,7 +32,7 @@ class PluginTest {
         String repository = System.getProperty("vev.repository").replace("\\", "/");
         String cacheDir = project.resolve(".vev-schema-cache").toString().replace("\\", "/");
         Files.writeString(project.resolve("build.gradle.kts"), """
-                plugins { kotlin("jvm") version "2.5.0-Beta2"; id("no.beint.vev") }
+                plugins { kotlin("jvm") version "2.5.0"; id("no.beint.vev") }
                 repositories { maven { url = uri("%s") }; mavenCentral() }
                 kotlin { jvmToolchain(27); compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_27) } }
                 tasks.named<no.beint.vev.gradle.GenerateSql>("generateVev") {
@@ -91,7 +91,7 @@ class PluginTest {
         Files.writeString(project.resolve("settings.gradle.kts"),
                 "rootProject.name = \"consumer\"\ninclude(\"first\", \"second\")\n");
         Files.writeString(project.resolve("build.gradle.kts"), """
-                plugins { kotlin("jvm") version "2.5.0-Beta2" apply false; id("no.beint.vev") apply false }
+                plugins { kotlin("jvm") version "2.5.0" apply false; id("no.beint.vev") apply false }
                 subprojects {
                     apply(plugin = "org.jetbrains.kotlin.jvm")
                     apply(plugin = "no.beint.vev")
@@ -134,7 +134,7 @@ class PluginTest {
         Path app = Files.createDirectories(project.resolve("app"));
         String cacheDir = project.resolve(".vev-schema-cache").toString().replace("\\", "/");
         Files.writeString(project.resolve("build.gradle.kts"), """
-                plugins { kotlin("jvm") version "2.5.0-Beta2" apply false; id("no.beint.vev") apply false }
+                plugins { kotlin("jvm") version "2.5.0" apply false; id("no.beint.vev") apply false }
                 subprojects {
                     apply(plugin = "org.jetbrains.kotlin.jvm")
                     repositories { maven { url = uri("%s") }; mavenCentral() }
@@ -181,7 +181,7 @@ class PluginTest {
     @Test void checkRejectsQueriesThatMainCodeNeverCalls() throws Exception {
         Files.writeString(project.resolve("settings.gradle.kts"), "rootProject.name = \"consumer\"\n");
         Files.writeString(project.resolve("build.gradle.kts"), """
-                plugins { kotlin("jvm") version "2.5.0-Beta2"; id("no.beint.vev") }
+                plugins { kotlin("jvm") version "2.5.0"; id("no.beint.vev") }
                 repositories { maven { url = uri("%s") }; mavenCentral() }
                 kotlin { jvmToolchain(27); compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_27) } }
                 tasks.named<no.beint.vev.gradle.GenerateSql>("generateVev") {
@@ -230,7 +230,7 @@ class PluginTest {
     @Test void checkVerifiesCrossServiceCallGraphBoundaries() throws Exception {
         Files.writeString(project.resolve("settings.gradle.kts"), "rootProject.name = \"consumer\"\n");
         Files.writeString(project.resolve("build.gradle.kts"), """
-                plugins { kotlin("jvm") version "2.5.0-Beta2"; id("no.beint.vev") }
+                plugins { kotlin("jvm") version "2.5.0"; id("no.beint.vev") }
                 repositories { maven { url = uri("%s") }; mavenCentral() }
                 kotlin { jvmToolchain(27); compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_27) } }
                 tasks.named<no.beint.vev.gradle.GenerateSql>("generateVev") {
@@ -330,7 +330,7 @@ class PluginTest {
         Files.writeString(project.resolve("settings.gradle.kts"),
                 "rootProject.name = \"consumer\"\ninclude(\"first\", \"second\", \"app\")\n");
         Files.writeString(project.resolve("build.gradle.kts"), """
-                plugins { kotlin("jvm") version "2.5.0-Beta2" apply false; id("no.beint.vev") apply false }
+                plugins { kotlin("jvm") version "2.5.0" apply false; id("no.beint.vev") apply false }
                 subprojects {
                     apply(plugin = "org.jetbrains.kotlin.jvm")
                     apply(plugin = "no.beint.vev")
@@ -443,7 +443,7 @@ class PluginTest {
     @Test void callGraphDetectsNewIoSinksSyncLambdasRunBlockingAndSpringEventListeners() throws Exception {
         Files.writeString(project.resolve("settings.gradle.kts"), "rootProject.name = \"consumer\"\n");
         Files.writeString(project.resolve("build.gradle.kts"), """
-                plugins { kotlin("jvm") version "2.5.0-Beta2"; id("no.beint.vev") }
+                plugins { kotlin("jvm") version "2.5.0"; id("no.beint.vev") }
                 repositories { maven { url = uri("%s") }; mavenCentral() }
                 kotlin { jvmToolchain(27); compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_27) } }
                 tasks.named<no.beint.vev.gradle.GenerateSql>("generateVev") {
@@ -641,7 +641,7 @@ class PluginTest {
         Files.writeString(consumer, validConsumer);
 
         String buildTemplate = """
-                plugins { kotlin("jvm") version "2.5.0-Beta2"; id("no.beint.vev") }
+                plugins { kotlin("jvm") version "2.5.0"; id("no.beint.vev") }
                 repositories { maven { url = uri("%s") }; mavenCentral() }
                 kotlin {
                     jvmToolchain(27)

@@ -6,7 +6,7 @@ Write SQL. Vev applies your Flyway migrations to a disposable PostgreSQL databas
 uses PostgreSQL Parse/Describe to validate queries, and generates Kotlin data classes
 and JDBC implementations. The runtime has no external dependencies.
 
-Requires JDK 27 or newer, Kotlin 2.5.0-Beta2 and PostgreSQL 19. The build machine needs the
+Requires JDK 27 or newer, Kotlin 2.5.0 and PostgreSQL 19. The build machine needs the
 PostgreSQL 19 server binaries (`postgres`, `initdb`, `pg_ctl`); the deployed application only
 needs JDBC and its pool. The plugin uses `PATH`, then the standard Homebrew, Debian/Ubuntu,
 PGDG RPM and Postgres.app locations; set `postgresBin` for any other directory.
@@ -35,7 +35,7 @@ In the application module:
 
 ```kotlin
 plugins {
-    kotlin("jvm") version "2.5.0-Beta2"
+    kotlin("jvm") version "2.5.0"
     id("no.beint.vev") version "5.5.2"
 }
 kotlin {
