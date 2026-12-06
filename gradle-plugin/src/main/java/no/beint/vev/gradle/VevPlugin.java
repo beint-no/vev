@@ -25,7 +25,6 @@ public final class VevPlugin implements Plugin<Project> {
             generate.getRelationsManifest().convention(project.getLayout().getBuildDirectory().file("vev/relations.txt"));
             generate.getClassName().convention("Queries");
             generate.getPostgresBin().convention(project.getProviders().of(PostgresBin.class, specification -> {}));
-            generate.getSchemaCacheDir().convention(project.getGradle().getGradleUserHomeDir().toPath().resolve("vev/schemas").toString());
             generate.usesService(cluster);
             generate.getPostgresVersion().convention(project.getProviders().of(PostgresVersion.class,
                     specification -> specification.getParameters().getBin().set(generate.getPostgresBin())));
@@ -41,7 +40,6 @@ public final class VevPlugin implements Plugin<Project> {
             check.getIgnoredTables().convention(java.util.Set.of());
             check.getPostgresBin().convention(task.flatMap(GenerateSql::getPostgresBin));
             check.getPostgresVersion().convention(task.flatMap(GenerateSql::getPostgresVersion));
-            check.getSchemaCacheDir().convention(task.flatMap(GenerateSql::getSchemaCacheDir));
             check.getCompilerClasspath().from(compiler);
             check.usesService(cluster);
             check.getReport().convention(project.getLayout().getBuildDirectory().file("reports/vev/table-usage.txt"));

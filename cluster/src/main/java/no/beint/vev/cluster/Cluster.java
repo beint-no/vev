@@ -3,17 +3,12 @@ package no.beint.vev.cluster;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
-import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -33,18 +28,6 @@ public final class Cluster implements AutoCloseable {
     private final Thread shutdown;
 
     public Cluster(String bin) throws IOException, InterruptedException {
-        this(bin, null);
-    }
-
-    /**
-     * Start a disposable cluster cloned from a cleanly stopped schema template directory
-     * produced by {@link #closeAndCacheTemplate(Path)}.
-     */
-    public static Cluster fromTemplate(String bin, Path templateDir) throws IOException, InterruptedException {
-        return new Cluster(bin, java.util.Objects.requireNonNull(templateDir));
-    }
-
-    private Cluster(String bin, Path templateDir) throws IOException, InterruptedException {
         this.bin = bin == null ? "" : bin;
         directory = Files.createTempDirectory("vev-pg19-");
         shutdown = new Thread(() -> {
@@ -54,25 +37,13 @@ public final class Cluster implements AutoCloseable {
         try {
             String version = run(Duration.ofSeconds(10), "postgres", "--version");
             if (!version.matches("(?s).*PostgreSQL\\) 19\\..*")) throw new IOException("Vev requires PostgreSQL 19 binaries: " + version.strip());
-            if (templateDir == null) {
-                password = UUID.randomUUID().toString();
-                Path passwordFile = directory.resolve("password");
-                Files.writeString(passwordFile, password);
-                try {
-                    run(Duration.ofSeconds(60), "initdb", "-D", data().toString(), "--username=vev",
-                            "--auth=scram-sha-256", "--pwfile=" + passwordFile, "--encoding=UTF8", "--locale=C");
-                } finally { Files.deleteIfExists(passwordFile); }
-            } else {
-                Path templateData = templateDir.resolve("data");
-                Path templatePassword = templateDir.resolve("password");
-                if (!Files.isDirectory(templateData) || !Files.isRegularFile(templatePassword)) {
-                    throw new IOException("Incomplete Vev schema template: " + templateDir);
-                }
-                password = Files.readString(templatePassword).strip();
-                cloneDirectory(templateData, data());
-                Files.deleteIfExists(data().resolve("postmaster.pid"));
-                Files.deleteIfExists(data().resolve("postmaster.opts"));
-            }
+            password = UUID.randomUUID().toString();
+            Path passwordFile = directory.resolve("password");
+            Files.writeString(passwordFile, password);
+            try {
+                run(Duration.ofSeconds(60), "initdb", "-D", data().toString(), "--username=vev",
+                        "--auth=scram-sha-256", "--pwfile=" + passwordFile, "--encoding=UTF8", "--locale=C");
+            } finally { Files.deleteIfExists(passwordFile); }
             startPostmaster();
         } catch (IOException | InterruptedException | RuntimeException failure) {
             try { close(); } catch (Exception cleanup) { failure.addSuppressed(cleanup); }
@@ -132,48 +103,6 @@ public final class Cluster implements AutoCloseable {
         }
     }
 
-    /**
-     * Cleanly stop this cluster, atomically cache its migrated data directory as a reusable template,
-     * and remove the temporary working directory.
-     */
-    public synchronized void closeAndCacheTemplate(Path targetDir) throws IOException {
-        if (closed) return;
-        try {
-            if (started || Files.exists(data().resolve("postmaster.pid"))) {
-                // Fast shutdown writes a clean checkpoint so cloned starts skip crash recovery.
-                try { run(Duration.ofSeconds(60), "pg_ctl", "-D", data().toString(), "-m", "fast", "-w", "stop"); }
-                catch (InterruptedException failure) { Thread.currentThread().interrupt(); throw new IOException("Interrupted stopping Vev PostgreSQL", failure); }
-                started = false;
-            }
-            if (!Files.exists(targetDir)) {
-                Path parent = targetDir.getParent();
-                if (parent != null) Files.createDirectories(parent);
-                setOwnerOnly(parent, true);
-                Path staging = Files.createTempDirectory(parent, ".vev-staging-");
-                setOwnerOnly(staging, true);
-                try {
-                    cloneDirectory(data(), staging.resolve("data"));
-                    Path passwordFile = staging.resolve("password");
-                    Files.writeString(passwordFile, password);
-                    setOwnerOnly(passwordFile, false);
-                    try {
-                        Files.move(staging, targetDir, StandardCopyOption.ATOMIC_MOVE);
-                    } catch (FileAlreadyExistsException ignored) {
-                        deleteTree(staging);
-                    } catch (AtomicMoveNotSupportedException fallback) {
-                        try { Files.move(staging, targetDir); }
-                        catch (FileAlreadyExistsException ignored) { deleteTree(staging); }
-                    }
-                } catch (IOException | RuntimeException failure) {
-                    try { deleteTree(staging); } catch (IOException ignored) { }
-                    throw failure;
-                }
-            }
-        } finally {
-            close();
-        }
-    }
-
     @Override public synchronized void close() throws IOException {
         if (closed) return;
         if (started || Files.exists(data().resolve("postmaster.pid"))) {
@@ -186,47 +115,6 @@ public final class Cluster implements AutoCloseable {
         if (Thread.currentThread() != shutdown) {
             try { Runtime.getRuntime().removeShutdownHook(shutdown); } catch (IllegalStateException shuttingDown) { }
         }
-    }
-
-    private static void cloneDirectory(Path source, Path target) throws IOException {
-        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        List<String> command = os.contains("mac")
-                ? List.of("cp", "-cR", source.toString(), target.toString())
-                : os.contains("linux")
-                ? List.of("cp", "-a", "--reflink=auto", source.toString(), target.toString())
-                : null;
-        if (command != null) {
-            try {
-                Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
-                if (process.waitFor(30, TimeUnit.SECONDS) && process.exitValue() == 0) {
-                    setOwnerOnly(target, true);
-                    return;
-                }
-                process.destroyForcibly();
-                deleteTree(target);
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                throw new IOException("Interrupted cloning Vev schema template", interrupted);
-            } catch (IOException ignored) {
-                deleteTree(target);
-            }
-        }
-        try (var paths = Files.walk(source)) {
-            for (Path path : paths.toList()) {
-                Path relative = source.relativize(path);
-                Path destination = target.resolve(relative);
-                if (Files.isDirectory(path)) Files.createDirectories(destination);
-                else Files.copy(path, destination, StandardCopyOption.COPY_ATTRIBUTES);
-            }
-        }
-        setOwnerOnly(target, true);
-    }
-
-    private static void setOwnerOnly(Path path, boolean directory) {
-        if (path == null || !Files.exists(path)) return;
-        try {
-            Files.setPosixFilePermissions(path, PosixFilePermissions.fromString(directory ? "rwx------" : "rw-------"));
-        } catch (UnsupportedOperationException | IOException ignored) { }
     }
 
     private static void deleteTree(Path root) throws IOException {

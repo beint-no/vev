@@ -21,7 +21,6 @@ import org.gradle.api.services.ServiceReference;
 import org.gradle.api.tasks.Classpath;
 import org.gradle.api.tasks.Input;
 import org.gradle.api.tasks.InputDirectory;
-import org.gradle.api.tasks.Internal;
 import org.gradle.api.tasks.OutputDirectory;
 import org.gradle.api.tasks.OutputFile;
 import org.gradle.api.tasks.PathSensitive;
@@ -42,7 +41,6 @@ public abstract class GenerateSql extends DefaultTask {
     @Input public abstract Property<String> getClassName();
     @Input public abstract Property<String> getPostgresBin();
     @Input public abstract Property<String> getPostgresVersion();
-    @Internal public abstract Property<String> getSchemaCacheDir();
     @Classpath public abstract ConfigurableFileCollection getCompilerClasspath();
     @ServiceReference("vevCluster") public abstract Property<VevCluster> getCluster();
     @Inject protected abstract WorkerExecutor getWorkerExecutor();
@@ -53,7 +51,7 @@ public abstract class GenerateSql extends DefaultTask {
                 getPostgresVersion().get(),
                 getMigrations().get().getAsFile().toPath(),
                 getFixtures().isPresent() ? getFixtures().get().getAsFile().toPath() : null);
-        cluster.withSchema(database, getPostgresBin().get(), getSchemaCacheDir().getOrElse(""), (details, name) -> compiler(List.of(
+        cluster.withSchema(database, getPostgresBin().get(), (details, name) -> compiler(List.of(
                 "--mode", "migrate",
                 "--migrations", getMigrations().get().getAsFile().toString(),
                 "--url", details.url(), "--user", details.user(), "--password", details.password(),
