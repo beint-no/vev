@@ -35,10 +35,9 @@ The table uses the quick configuration against optimal `fetchSize = 0` baselines
 | 600 rows | 346.43 ± 12.25 (377,964 B) | 355.98 ± 12.88 (399,808 B) |
 
 For 1,000 varied queries, cold schema setup took 1.658s, SQL description/generation
-0.440s and Kotlin compilation 8.615s. On subsequent Gradle builds with unchanged migrations,
-the schema-digest template cache clones the migrated data directory via copy-on-write and skips
-both `initdb` and Flyway replay. Gradle separately verifies skipped no-op generation,
-configuration-cache reuse, schema-template reuse, and unchanged output timestamps.
+0.440s and Kotlin compilation 8.615s. Within a build, modules sharing migrations reuse one
+disposable cluster that is deleted when the build finishes. Gradle separately verifies skipped
+no-op generation, configuration-cache reuse, and unchanged output timestamps.
 
 The Hibernate comparison maps the same native SQL into the same Kotlin result class,
 with identical values, ordering, fetch size and transaction boundaries. Pool acquisition

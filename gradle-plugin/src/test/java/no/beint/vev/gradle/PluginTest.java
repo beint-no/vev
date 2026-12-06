@@ -30,16 +30,14 @@ class PluginTest {
     @Test void generatedSourcesConfigurationCacheAndMigrationInvalidation() throws Exception {
         Files.writeString(project.resolve("settings.gradle.kts"), "rootProject.name = \"consumer\"\n");
         String repository = System.getProperty("vev.repository").replace("\\", "/");
-        String cacheDir = project.resolve(".vev-schema-cache").toString().replace("\\", "/");
         Files.writeString(project.resolve("build.gradle.kts"), """
                 plugins { kotlin("jvm") version "2.5.0"; id("no.beint.vev") }
                 repositories { maven { url = uri("%s") }; mavenCentral() }
                 kotlin { jvmToolchain(27); compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_27) } }
                 tasks.named<no.beint.vev.gradle.GenerateSql>("generateVev") {
                     packageName.set("sample")
-                    schemaCacheDir.set("%s")
                 }
-                """.formatted(repository, cacheDir));
+                """.formatted(repository));
         Files.writeString(project.resolve("gradle.properties"), "org.gradle.configuration-cache=true\n");
         Path sql = Files.createDirectories(project.resolve("src/main/sql")).resolve("find.sql");
         Path migration = Files.createDirectories(project.resolve("src/main/resources/db/migration")).resolve("V1__item.sql");
@@ -58,8 +56,7 @@ class PluginTest {
         Files.writeString(sql, "-- vev.name: find :optional\n-- vev.scope: global\nSELECT id,name FROM item WHERE id=:id AND name <> 'changed';");
         var sqlEdit = runner().build();
         assertTrue(sqlEdit.getOutput().contains("BUILD SUCCESSFUL"));
-        assertTrue(sqlEdit.getOutput().contains("Vev reused cached PostgreSQL 19 schema"), sqlEdit.getOutput());
-        assertEquals(0, count(sqlEdit.getOutput(), "Vev migrating build database"), sqlEdit.getOutput());
+        assertTrue(sqlEdit.getOutput().contains("Vev migrating build database"), sqlEdit.getOutput());
         assertEquals(facadeTime, Files.getLastModifiedTime(facade), "SQL-only edits must not rewrite the Kotlin facade");
         assertTrue(Files.readString(project.resolve("build/generated/vev/Queries_find_Sql.kt")).contains("changed"));
         Files.writeString(migration.resolveSibling("V2__index.sql"), "CREATE INDEX ON item(id);");
@@ -87,7 +84,6 @@ class PluginTest {
     /** A repository with many modules must pay for one cluster and one migration replay, not one per module. */
     @Test void modulesSharingASchemaStartOneClusterAndMigrateOnce() throws Exception {
         String repository = System.getProperty("vev.repository").replace("\\", "/");
-        String cacheDir = project.resolve(".vev-schema-cache").toString().replace("\\", "/");
         Files.writeString(project.resolve("settings.gradle.kts"),
                 "rootProject.name = \"consumer\"\ninclude(\"first\", \"second\")\n");
         Files.writeString(project.resolve("build.gradle.kts"), """
@@ -103,10 +99,9 @@ class PluginTest {
                     tasks.named<no.beint.vev.gradle.GenerateSql>("generateVev") {
                         packageName.set("sample." + project.name)
                         migrations.set(rootProject.layout.projectDirectory.dir("migration"))
-                        schemaCacheDir.set("%s")
                     }
                 }
-                """.formatted(repository, cacheDir));
+                """.formatted(repository));
         Files.writeString(project.resolve("gradle.properties"),
                 "org.gradle.configuration-cache=true\n");
         Files.writeString(Files.createDirectories(project.resolve("migration")).resolve("V1__item.sql"),
@@ -132,7 +127,6 @@ class PluginTest {
                 """);
         Path storage = Files.createDirectories(project.resolve("storage"));
         Path app = Files.createDirectories(project.resolve("app"));
-        String cacheDir = project.resolve(".vev-schema-cache").toString().replace("\\", "/");
         Files.writeString(project.resolve("build.gradle.kts"), """
                 plugins { kotlin("jvm") version "2.5.0" apply false; id("no.beint.vev") apply false }
                 subprojects {
@@ -145,9 +139,8 @@ class PluginTest {
                 plugins { id("no.beint.vev") }
                 tasks.named<no.beint.vev.gradle.GenerateSql>("generateVev") {
                     packageName.set("storage.sql")
-                    schemaCacheDir.set("%s")
                 }
-                """.formatted(cacheDir));
+                """);
         Files.writeString(app.resolve("build.gradle.kts"), "dependencies { \"implementation\"(project(\":storage\")) }");
         Files.writeString(Files.createDirectories(storage.resolve("src/main/resources/db/migration")).resolve("V1__item.sql"),
                 "CREATE TABLE item(id int PRIMARY KEY, name text NOT NULL);");
@@ -186,10 +179,8 @@ class PluginTest {
                 kotlin { jvmToolchain(27); compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_27) } }
                 tasks.named<no.beint.vev.gradle.GenerateSql>("generateVev") {
                     packageName.set("sample.sql")
-                    schemaCacheDir.set("%s")
                 }
-                """.formatted(System.getProperty("vev.repository").replace("\\", "/"),
-                project.resolve(".vev-schema-cache").toString().replace("\\", "/")));
+                """.formatted(System.getProperty("vev.repository").replace("\\", "/")));
         Files.writeString(project.resolve("gradle.properties"), "org.gradle.configuration-cache=true\n");
         Files.writeString(Files.createDirectories(project.resolve("src/main/resources/db/migration")).resolve("V1__item.sql"),
                 "CREATE TABLE item(id int PRIMARY KEY, name text NOT NULL);");
@@ -235,10 +226,8 @@ class PluginTest {
                 kotlin { jvmToolchain(27); compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_27) } }
                 tasks.named<no.beint.vev.gradle.GenerateSql>("generateVev") {
                     packageName.set("sample.sql")
-                    schemaCacheDir.set("%s")
                 }
-                """.formatted(System.getProperty("vev.repository").replace("\\", "/"),
-                project.resolve(".vev-schema-cache").toString().replace("\\", "/")));
+                """.formatted(System.getProperty("vev.repository").replace("\\", "/")));
         Files.writeString(project.resolve("gradle.properties"), "org.gradle.configuration-cache=true\n");
         Files.writeString(Files.createDirectories(project.resolve("src/main/resources/db/migration")).resolve("V1__item.sql"),
                 "CREATE TABLE item(id int PRIMARY KEY, name text NOT NULL);");
@@ -326,7 +315,6 @@ class PluginTest {
 
     @Test void verifyTableUsageDetectsUnusedTablesAcrossModules() throws Exception {
         String repository = System.getProperty("vev.repository").replace("\\", "/");
-        String cacheDir = project.resolve(".vev-schema-cache").toString().replace("\\", "/");
         Files.writeString(project.resolve("settings.gradle.kts"),
                 "rootProject.name = \"consumer\"\ninclude(\"first\", \"second\", \"app\")\n");
         Files.writeString(project.resolve("build.gradle.kts"), """
@@ -342,10 +330,9 @@ class PluginTest {
                     tasks.named<no.beint.vev.gradle.GenerateSql>("generateVev") {
                         packageName.set("sample." + project.name)
                         migrations.set(rootProject.layout.projectDirectory.dir("migration"))
-                        schemaCacheDir.set("%s")
                     }
                 }
-                """.formatted(repository, cacheDir));
+                """.formatted(repository));
         Files.writeString(project.resolve("gradle.properties"), "org.gradle.configuration-cache=true\n");
         Files.writeString(Files.createDirectories(project.resolve("migration")).resolve("V1__schema.sql"), """
                 CREATE SCHEMA external_svc;
@@ -448,13 +435,11 @@ class PluginTest {
                 kotlin { jvmToolchain(27); compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_27) } }
                 tasks.named<no.beint.vev.gradle.GenerateSql>("generateVev") {
                     packageName.set("sample.sql")
-                    schemaCacheDir.set("%s")
                 }
                 tasks.named<no.beint.vev.gradle.VerifyCallGraph>("verifyVevCallGraph") {
                     packagePrefixes.set(setOf("sample"))
                 }
-                """.formatted(System.getProperty("vev.repository").replace("\\", "/"),
-                project.resolve(".vev-schema-cache").toString().replace("\\", "/")));
+                """.formatted(System.getProperty("vev.repository").replace("\\", "/")));
         Files.writeString(project.resolve("gradle.properties"), "org.gradle.configuration-cache=true\n");
         Files.writeString(Files.createDirectories(project.resolve("src/main/resources/db/migration")).resolve("V1__item.sql"),
                 "CREATE TABLE item(id int PRIMARY KEY, name text NOT NULL);");
@@ -599,7 +584,6 @@ class PluginTest {
 
     @Test void generatedCodeCompilesCleanlyUnderStrictWarningsAndReturnValueChecker() throws Exception {
         String repository = System.getProperty("vev.repository").replace("\\", "/");
-        String cacheDir = project.resolve(".vev-schema-cache").toString().replace("\\", "/");
         Files.writeString(project.resolve("settings.gradle.kts"), "rootProject.name = \"strict-consumer\"\n");
         Files.writeString(project.resolve("gradle.properties"), "org.gradle.configuration-cache=true\n");
         Files.writeString(Files.createDirectories(project.resolve("src/main/resources/db/migration")).resolve("V1__item.sql"),
@@ -652,7 +636,6 @@ class PluginTest {
                 }
                 tasks.named<no.beint.vev.gradle.GenerateSql>("generateVev") {
                     packageName.set("sample.sql")
-                    schemaCacheDir.set("%s")
                 }
                 """;
 
@@ -663,7 +646,7 @@ class PluginTest {
                 extraWarnings.set(true)
                 allWarningsAsErrors.set(true)
                 freeCompilerArgs.add("-Xreturn-value-checker=full")
-                """, cacheDir));
+                """));
         var strictBuild = runner.withArguments("clean", "check", "--console=plain").build();
         assertTrue(strictBuild.getOutput().contains("BUILD SUCCESSFUL"), strictBuild.getOutput());
 
@@ -677,12 +660,12 @@ class PluginTest {
         Files.writeString(project.resolve("build.gradle.kts"), buildTemplate.formatted(repository, """
                 extraWarnings.set(true)
                 allWarningsAsErrors.set(true)
-                """, cacheDir));
+                """));
         var noCheckerStrict = runner.withArguments("clean", "check", "--console=plain").build();
         assertTrue(noCheckerStrict.getOutput().contains("BUILD SUCCESSFUL"), noCheckerStrict.getOutput());
 
         // 3. Default Kotlin 2.5 flags (no extraWarnings, no -Xreturn-value-checker).
-        Files.writeString(project.resolve("build.gradle.kts"), buildTemplate.formatted(repository, "", cacheDir));
+        Files.writeString(project.resolve("build.gradle.kts"), buildTemplate.formatted(repository, ""));
         var defaultBuild = runner.withArguments("clean", "check", "--console=plain").build();
         assertTrue(defaultBuild.getOutput().contains("BUILD SUCCESSFUL"), defaultBuild.getOutput());
     }

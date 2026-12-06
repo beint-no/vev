@@ -36,7 +36,7 @@ In the application module:
 ```kotlin
 plugins {
     kotlin("jvm") version "2.5.0"
-    id("no.beint.vev") version "5.5.3"
+    id("no.beint.vev") version "6.0.0"
 }
 kotlin {
     jvmToolchain(27)
@@ -202,12 +202,10 @@ transaction manager.
 ## Build behavior
 
 Generation uses a disposable build-local PostgreSQL cluster, shared across modules with
-the same migrations. Cleanly stopped migrated data directories are cached per schema digest
-(under `~/.gradle/vev/schemas` by default, configurable via `schemaCacheDir`) and cloned with
-copy-on-write on subsequent builds, skipping `initdb` and Flyway replay on SQL-only edits.
-Unchanged generation is skipped. SQL edits rewrite only changed implementations; schema changes
-revalidate queries. Identical generated files retain their timestamps. The Kotlin facade remains
-stable when signatures do.
+the same migrations and deleted when the build finishes. Unchanged generation is skipped.
+SQL edits rewrite only changed implementations; schema changes revalidate queries.
+Identical generated files retain their timestamps. The Kotlin facade remains stable when
+signatures do.
 
 `check` (and so `build`) runs `verifyVevUsage`, which reads the module's compiled main classes and fails
 when a generated query is never called, and `verifyVevCallGraph`, which checks cross-service `Db` call graphs

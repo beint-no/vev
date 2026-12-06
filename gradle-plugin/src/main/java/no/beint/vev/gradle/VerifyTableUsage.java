@@ -21,7 +21,6 @@ import org.gradle.api.tasks.Classpath;
 import org.gradle.api.tasks.Input;
 import org.gradle.api.tasks.InputDirectory;
 import org.gradle.api.tasks.InputFiles;
-import org.gradle.api.tasks.Internal;
 import org.gradle.api.tasks.OutputFile;
 import org.gradle.api.tasks.PathSensitive;
 import org.gradle.api.tasks.PathSensitivity;
@@ -46,7 +45,6 @@ public abstract class VerifyTableUsage extends DefaultTask {
     @Input public abstract SetProperty<String> getIgnoredTables();
     @Input public abstract Property<String> getPostgresBin();
     @Input public abstract Property<String> getPostgresVersion();
-    @Internal public abstract Property<String> getSchemaCacheDir();
     @Classpath public abstract ConfigurableFileCollection getCompilerClasspath();
     @ServiceReference("vevCluster") public abstract Property<VevCluster> getCluster();
     @OutputFile public abstract RegularFileProperty getReport();
@@ -58,7 +56,7 @@ public abstract class VerifyTableUsage extends DefaultTask {
                 getPostgresVersion().get(),
                 getMigrations().get().getAsFile().toPath(),
                 getFixtures().isPresent() ? getFixtures().get().getAsFile().toPath() : null);
-        cluster.withSchema(database, getPostgresBin().get(), getSchemaCacheDir().getOrElse(""), (details, name) -> compiler(List.of(
+        cluster.withSchema(database, getPostgresBin().get(), (details, name) -> compiler(List.of(
                 "--mode", "migrate",
                 "--migrations", getMigrations().get().getAsFile().toString(),
                 "--url", details.url(), "--user", details.user(), "--password", details.password(),
