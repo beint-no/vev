@@ -94,16 +94,11 @@ unknown/duplicate directives, SQLSTATE diagnostics, stable generation and stale 
 Independent Kotlin/Java consumers exercise the actual release bundle and Gradle plugin.
 
 Linux and macOS correctness tasks execute against their installed PostgreSQL; compilation
-may be cached, test results are not. The performance job requires all 42 variants, complete
-forks/iterations and the build report. Gross timing, allocation and build regressions fail.
-Weekly CI runs the longer configuration. Raw JSON is retained below and as CI artifacts.
+may be cached, test results are not. The opt-in `workflow_dispatch` performance job requires all 42 variants, complete
+forks/iterations and the build report, and retains raw JSON as CI artifacts. Gross timing, allocation and build regressions fail.
 
 Benchmark clusters disable durability; write benchmarks roll back to preserve their data.
 They measure mapping/query execution, rather than durable commits, network latency or
 production contention. PostgreSQL permissions and business invariants also need application
 execution tests. The ReAI trial validates its generated queries against current migrations
 and compares behavior on the restored local database.
-
-[Runtime matrix](measurements/2.5.0-matrix.json) ·
-[Build phases](measurements/2.5.0-build.json) ·
-[Focused entity-write comparison](measurements/2.5.0-settings-update-long.json) · [Environment](measurements/environment.json)
