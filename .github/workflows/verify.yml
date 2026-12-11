@@ -85,7 +85,7 @@ jobs:
           echo '/usr/lib/postgresql/19/bin' >> "$GITHUB_PATH"
       - name: Measure schema bootstrap, SQL generation, and Kotlin compilation
         run: ./gradlew :benchmarks:buildPerformance --console=plain
-      - name: JDBC, Hibernate projections and entity writes with allocation profiling
+      - name: JDBC projections and writes with allocation profiling
         env:
           EVENT: ${{ github.event_name }}
         run: |

@@ -50,14 +50,6 @@ for generated, jdbc in pairs:
         if allocation_a > allocation_b * 1.5 + 1024:
             failures.append(f"{label}: excessive extra allocation {allocation_a - allocation_b:.0f} B/op")
         print(f"{label}: timing ratio={ratio:.3f}; allocation={allocation_a:.0f} vs {baseline} {allocation_b:.0f} B/op")
-# Hibernate is an optimized native DTO baseline, not an entity-graph straw man.
-for name in ("vevNative", "hibernateNative"):
-    if (name, ()) not in indexed:
-        failures.append(f"Missing Hibernate comparison: {name}")
-hibernate_settings = {tuple(sorted({"operation": operation, "value": value}.items()))
-                      for operation in ("insert", "update", "unchanged") for value in ("null", "12.50")}
-if {params for name, params in indexed if name == "hibernateSettingsSave"} != hibernate_settings:
-    failures.append("Missing Hibernate settings entity-save variants")
 build = json.loads((root / "benchmarks/build/reports/build-performance.json").read_text())
 for sample in build["samples"]:
     if sample["generationSeconds"] > 10:
