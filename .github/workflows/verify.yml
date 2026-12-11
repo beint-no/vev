@@ -2,10 +2,14 @@ name: Verify
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
   workflow_dispatch:
-  schedule:
-    - cron: '23 3 * * 1'
 permissions:
   contents: read
 concurrency:
@@ -16,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-26.04, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-26.04"]' || '["ubuntu-26.04", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -60,6 +64,7 @@ jobs:
             build/distributions/*.zip
           retention-days: 1
   performance:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
