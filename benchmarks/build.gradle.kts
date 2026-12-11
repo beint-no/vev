@@ -4,7 +4,7 @@ dependencies {
     jmh(project(":compiler"))
     jmh(project(":verification"))
     jmh("org.postgresql:postgresql:42.7.15")
-    jmh("org.hibernate.orm:hibernate-core:7.4.17.Final")
+    jmh("org.hibernate.orm:hibernate-core:7.4.18.Final")
 }
 sourceSets.named("jmh") { resources.srcDir(project(":verification").file("src/main")) }
 jmh {
