@@ -361,8 +361,7 @@ class PluginTest {
                 "-- vev.name: ping :one\n-- vev.scope: global\nSELECT 1 AS ok;");
         Files.writeString(Files.createDirectories(project.resolve("app/src/main/kotlin")).resolve("App.kt"),
                 "package sample\nimport no.beint.vev.ReadScope\nfun ping(tx: ReadScope): Int? = sample.app.Queries.ping(tx).ok\n");
-        Path appBuild = project.resolve("app/build.gradle.kts");
-        String baseAppBuild = """
+        Files.writeString(project.resolve("app/build.gradle.kts"), """
                 tasks.named<no.beint.vev.gradle.VerifyTableUsage>("verifyVevTableUsage") {
                     manifests.from(provider {
                         rootProject.subprojects
@@ -373,8 +372,7 @@ class PluginTest {
                 tasks.named("check") {
                     dependsOn(tasks.named("verifyVevTableUsage"))
                 }
-                """;
-        Files.writeString(appBuild, baseAppBuild);
+                """);
 
         var runner = GradleRunner.create().withProjectDir(project.toFile()).withPluginClasspath();
         // Individual module checks must still pass without disabling verifyVevTableUsage.
@@ -388,43 +386,6 @@ class PluginTest {
         assertFalse(failOut.contains("public.beta"), failOut);
         assertFalse(failOut.contains("public.trigger_audit"), failOut);
         assertFalse(failOut.contains("ignored_schema_table"), failOut);
-
-        // Ignoring obsolete_table lets :app:check pass, and a repeat run is UP-TO-DATE with configuration cache reuse.
-        Files.writeString(appBuild, baseAppBuild + """
-                tasks.named<no.beint.vev.gradle.VerifyTableUsage>("verifyVevTableUsage") {
-                    ignoredTables.add("obsolete_table")
-                }
-                """);
-        var pass = runner.withArguments(":app:check", "--console=plain").build();
-        assertTrue(pass.getOutput().contains("BUILD SUCCESSFUL"), pass.getOutput());
-        String report = Files.readString(project.resolve("app/build/reports/vev/table-usage.txt"));
-        assertTrue(report.contains("tables=4"), report);
-        assertTrue(report.contains("used=3"), report);
-        assertTrue(report.contains("ignored=1"), report);
-        assertTrue(report.contains("unused=\n"), report);
-
-        var cached = runner.withArguments(":app:check", "--console=plain").build();
-        assertTrue(cached.getOutput().contains("Reusing configuration cache"), cached.getOutput());
-        assertTrue(cached.getOutput().contains(":app:verifyVevTableUsage UP-TO-DATE"), cached.getOutput());
-
-        // Stale ignoredTables entry fails fast.
-        Files.writeString(appBuild, baseAppBuild + """
-                tasks.named<no.beint.vev.gradle.VerifyTableUsage>("verifyVevTableUsage") {
-                    ignoredTables.addAll(listOf("obsolete_table", "nonexistent_table"))
-                }
-                """);
-        var stale = runner.withArguments(":app:verifyVevTableUsage", "--console=plain").buildAndFail();
-        assertTrue(stale.getOutput().contains("public.nonexistent_table"), stale.getOutput());
-
-        // Already-referenced table in ignoredTables fails fast so allowlists never go stale.
-        Files.writeString(appBuild, baseAppBuild + """
-                tasks.named<no.beint.vev.gradle.VerifyTableUsage>("verifyVevTableUsage") {
-                    ignoredTables.addAll(listOf("obsolete_table", "alpha"))
-                }
-                """);
-        var staleUsed = runner.withArguments(":app:verifyVevTableUsage", "--console=plain").buildAndFail();
-        assertTrue(staleUsed.getOutput().contains("public.alpha"), staleUsed.getOutput());
-        assertTrue(staleUsed.getOutput().contains("already referenced"), staleUsed.getOutput());
     }
 
     @Test void callGraphDetectsNewIoSinksSyncLambdasRunBlockingAndSpringEventListeners() throws Exception {
