@@ -119,38 +119,39 @@ public final class Session {
             }
         }
 
-        void runAfterCommit() {
-            runAll(afterCommit);
-        }
-
-        void runAfterCompletion() {
-            runAll(afterCompletion);
-        }
-
-        private static void runAll(List<Runnable> actions) {
-            if (actions == null) return;
-            Throwable failure = null;
-            for (Runnable action : actions) {
-                try { action.run(); }
-                catch (RuntimeException | Error exception) {
-                    if (failure == null) failure = exception; else failure.addSuppressed(exception);
-                }
-            }
+        void runCallbacks(boolean committed) {
+            Throwable failure = committed ? runAll(afterCommit, null) : null;
+            failure = runAll(afterCompletion, failure);
             if (failure instanceof RuntimeException runtime) throw runtime;
             if (failure instanceof Error error) throw error;
         }
 
-        PreparedStatement prepare(String sql) throws SQLException {
-            check();
-            PreparedStatement statement = connection.prepareStatement(sql);
-            if (queryTimeoutSeconds > 0) statement.setQueryTimeout(queryTimeoutSeconds);
-            return statement;
+        private static Throwable runAll(List<Runnable> actions, Throwable failure) {
+            if (actions == null) return failure;
+            for (Runnable action : actions) {
+                try { action.run(); }
+                catch (RuntimeException | Error exception) {
+                    if (failure == null) failure = exception;
+                    else if (failure != exception) failure.addSuppressed(exception);
+                }
+            }
+            return failure;
         }
 
-        PreparedStatement prepareCustomPlan(String sql) throws SQLException {
-            PreparedStatement statement = prepare(sql);
-            statement.unwrap(org.postgresql.PGStatement.class).setPrepareThreshold(0);
-            return statement;
+        PreparedStatement prepare(String sql, boolean customPlan) throws SQLException {
+            check();
+            PreparedStatement statement = connection.prepareStatement(sql);
+            try {
+                if (queryTimeoutSeconds > 0) statement.setQueryTimeout(queryTimeoutSeconds);
+                if (customPlan) statement.unwrap(org.postgresql.PGStatement.class).setPrepareThreshold(0);
+                return statement;
+            } catch (SQLException | RuntimeException | Error failure) {
+                try { statement.close(); }
+                catch (SQLException | RuntimeException | Error close) {
+                    if (failure != close) failure.addSuppressed(close);
+                }
+                throw failure;
+            }
         }
 
         Connection connection() {
@@ -183,8 +184,8 @@ public final class Session {
         public void afterCommit(Runnable action) { checkScope(); tx.afterCommit(action); }
         public void afterCompletion(Runnable action) { checkScope(); tx.afterCompletion(action); }
         public Connection connection() { checkScope(); return tx.connection(); }
-        public PreparedStatement prepare(String sql) throws SQLException { checkScope(); return tx.prepare(sql); }
-        public PreparedStatement prepareCustomPlan(String sql) throws SQLException { checkScope(); return tx.prepareCustomPlan(sql); }
+        public PreparedStatement prepare(String sql) throws SQLException { checkScope(); return tx.prepare(sql, false); }
+        public PreparedStatement prepareCustomPlan(String sql) throws SQLException { checkScope(); return tx.prepare(sql, true); }
         public void markFailed() { tx.markFailed(); }
     }
 

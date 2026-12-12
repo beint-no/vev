@@ -36,7 +36,7 @@ In the application module:
 ```kotlin
 plugins {
     kotlin("jvm") version "2.5.0"
-    id("no.beint.vev") version "6.0.0"
+    id("no.beint.vev") version "6.0.1"
 }
 kotlin {
     jvmToolchain(27)
@@ -182,7 +182,9 @@ statement timeouts (applied to both PostgreSQL `SET LOCAL statement_timeout` and
 recoverable sub-operations inside a write transaction (rolling back SQL/runtime errors and nested
 callbacks without poisoning the enclosing transaction). Register hooks via `beforeCommit` (write
 scopes only, preserving active tenant scope), `afterCommit` (runs all hooks after commit and
-connection close, outside any transaction), and `afterCompletion`.
+connection close, outside any transaction), and `afterCompletion`. If several hooks fail after
+`Db` commits, it runs the remaining hooks and throws the first failure with later failures
+suppressed. The write is already committed.
 
 Transactions stay on their owning thread and within the callback. Virtual threads
 work. Suspending a coroutine or sharing the connection with child threads is unsupported.

@@ -91,6 +91,27 @@ class WriteTest {
         assertNull(deleted.newAmount)
         assertNull(db.read(7) { Queries.writeSettings(it) })
     }
+
+    @Test fun `post-commit hooks run to completion and preserve the first failure after a committed write`() {
+        val first = IllegalStateException("afterCommit")
+        val second = IllegalArgumentException("afterCompletion")
+        val events = mutableListOf<String>()
+        val failure = assertThrows(IllegalStateException::class.java) {
+            db.write(7) { tx ->
+                Queries.saveWriteSettings(tx, BigDecimal.ONE, "committed")
+                tx.afterCommit { throw first }
+                tx.afterCommit { throw first } // Reusing a failure must not trigger self-suppression.
+                tx.afterCommit { events.add("commit") }
+                tx.afterCompletion { throw second }
+                tx.afterCompletion { events.add("completion") }
+            }
+        }
+        assertSame(first, failure)
+        assertEquals(listOf(second), failure.suppressed.toList())
+        assertEquals(listOf("commit", "completion"), events)
+        assertEquals("committed", db.read(7) { Queries.writeSettings(it)!!.label })
+    }
+
     @Test fun `application failure rolls back an upsert and subsequent update together`() {
         db.write(7) { Queries.saveWriteSettings(it, BigDecimal.ONE,"original") }
         assertThrows(IllegalArgumentException::class.java) {

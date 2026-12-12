@@ -828,12 +828,6 @@ public final class Db {
 
     private static void runCallbacksOutsideTransaction(Session.ActiveTx tx, boolean committed) {
         if (tx.afterCommit == null && tx.afterCompletion == null) return;
-        ScopedValue.where(CURRENT_TX, null).where(CURRENT_TENANT, 0).run(() -> {
-            try {
-                if (committed) tx.runAfterCommit();
-            } finally {
-                tx.runAfterCompletion();
-            }
-        });
+        ScopedValue.where(CURRENT_TX, null).where(CURRENT_TENANT, 0).run(() -> tx.runCallbacks(committed));
     }
 }
