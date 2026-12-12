@@ -28,14 +28,26 @@ class TransactionTest {
         boolean failClose;
         int major = 19;
         int queryTimeout;
+        SQLException timeoutFailure;
+        SQLException statementCloseFailure;
+        int statementCloses;
         final Statement statement = (Statement) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] {Statement.class}, (p, m, a) -> switch (m.getName()) {
             case "execute" -> { statements.add((String) a[0]); yield false; }
             case "close" -> null;
             default -> throw new UnsupportedOperationException(m.getName());
         });
         final PreparedStatement prepared = (PreparedStatement) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] {PreparedStatement.class}, (p, m, a) -> switch (m.getName()) {
-            case "setQueryTimeout" -> { queryTimeout = (int) a[0]; yield null; }
-            case "close" -> null;
+            case "setQueryTimeout" -> {
+                if (timeoutFailure != null) throw timeoutFailure;
+                queryTimeout = (int) a[0];
+                yield null;
+            }
+            case "unwrap" -> throw new SQLException("unwrap failed");
+            case "close" -> {
+                statementCloses++;
+                if (statementCloseFailure != null) throw statementCloseFailure;
+                yield null;
+            }
             default -> throw new UnsupportedOperationException(m.getName());
         });
         final Savepoint savepoint = (Savepoint) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] {Savepoint.class}, (p, m, a) -> switch (m.getName()) {
@@ -146,6 +158,28 @@ class TransactionTest {
         });
         assertEquals(12, borrowed.queryTimeout);
         assertFalse(borrowed.calls.contains("getMetaData"));
+    }
+
+    @Test void timeoutSetupFailureClosesStatementAndPreservesBothFailures() {
+        Fixture f = new Fixture();
+        f.timeoutFailure = new SQLException("timeout failed");
+        f.statementCloseFailure = new SQLException("statement close failed");
+        Db db = new Db(f.source).withTimeout(Duration.ofSeconds(1));
+        var error = assertThrows(VevSqlException.class, () -> db.read(tx -> tx.prepare("SELECT 1")));
+        assertSame(f.timeoutFailure, error.sqlException());
+        assertEquals(1, f.statementCloses);
+        assertArrayEquals(new Throwable[] {f.statementCloseFailure}, f.timeoutFailure.getSuppressed());
+        assertTrue(f.calls.contains("rollback"));
+    }
+
+    @Test void customPlanSetupFailureClosesStatementOnBorrowedConnection() {
+        Fixture f = new Fixture();
+        f.autoCommit = false;
+        var error = assertThrows(SQLException.class,
+                () -> Session.borrowRead(f.connection, tx -> tx.prepareCustomPlan("SELECT 1")));
+        assertEquals("unwrap failed", error.getMessage());
+        assertEquals(1, f.statementCloses);
+        assertFalse(f.calls.contains("close"));
     }
 
     @Test void borrowedGlobalScopeAppliesItsTimeoutAndPreservesCallerOwnership() throws Exception {
