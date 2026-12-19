@@ -214,7 +214,7 @@ class WriteTest {
             val outcomes=futures.map { it.get(20,TimeUnit.SECONDS) }
             assertEquals(listOf("40P01","committed"),outcomes.map { it.second }.sorted())
             val winner=outcomes.single { it.second=="committed" }.first
-            assertTrue(db.read(7) { Queries.customers(it, null).all { r -> r.name!!.startsWith("$winner ") } })
+            assertTrue(db.read(7) { Queries.customers(it, null).all { r -> r.name.startsWith("$winner ") } })
         }
     }
     @Test fun `borrowed caller can recover at a savepoint only by starting a new scope`() {

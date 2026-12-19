@@ -118,14 +118,9 @@ class TenantScanTest {
         compile("INSERT INTO postings(id, tenant_id, voucher_id, posting_date, account_number, amount, currency, row_number, is_vat_posting) VALUES (:id, :tenantId, :voucherId, :day, 1000, 10, 'NOK', 1, false) ON CONFLICT (id) DO UPDATE SET amount=EXCLUDED.amount WHERE postings.tenant_id=:tenantId RETURNING id");
 
         // Unsafe inserts fail at build time.
-        for (String badInsert : List.of(
-                "INSERT INTO departments(tenant_id, name) VALUES (CASE WHEN :tenantId > 0 THEN 999 ELSE 999 END, :name) RETURNING id",
-                "INSERT INTO departments(tenant_id, name) VALUES (:otherTenant, :name) RETURNING id -- WHERE :tenantId > 0"
-        )) {
-            if (badInsert.contains("-- WHERE")) continue;
-            var error = assertThrows(IllegalArgumentException.class, () -> compile(badInsert));
-            assertTrue(error.getMessage().contains("Tenant INSERT into public.departments"), error.getMessage());
-        }
+        var badInsert = assertThrows(IllegalArgumentException.class, () -> compile(
+                "INSERT INTO departments(tenant_id, name) VALUES (CASE WHEN :tenantId > 0 THEN 999 ELSE 999 END, :name) RETURNING id"));
+        assertTrue(badInsert.getMessage().contains("Tenant INSERT into public.departments"), badInsert.getMessage());
         var wrongParam = assertThrows(IllegalArgumentException.class, () -> compile(
                 "INSERT INTO departments(tenant_id, name) SELECT :otherTenant::int, :name FROM (VALUES (:tenantId::int)) v(t) RETURNING id"));
         assertTrue(wrongParam.getMessage().contains("Tenant INSERT into public.departments"), wrongParam.getMessage());
@@ -207,5 +202,39 @@ class TenantScanTest {
         assertFalse(resultOnly.hasWriteOrLock());
         assertFalse(resultOnly.hasNonModifyRelation());
         assertFalse(resultOnly.hasModifyTable());
+    }
+
+    @Test void quoteIdentMatchesPostgresForAllKeywordsAndEdgeCases() throws Exception {
+        try (var connection = postgres.connect()) {
+            var catalog = TenantScans.Catalog.load(connection);
+            List<String> samples = new ArrayList<>(List.of(
+                    "", "a", "_a", "a_1", "1a", "A", "V", "a$b", "a\"b", "\"\"", "a b", "a-b", "æ",
+                    "public", "postings", "user", "order", "select", "name", "value", "type", "int", "integer"
+            ));
+            try (var st = connection.createStatement(); var rows = st.executeQuery("SELECT word FROM pg_get_keywords()")) {
+                while (rows.next()) samples.add(rows.getString(1));
+            }
+            assertTrue(samples.size() > 400, "Expected full PostgreSQL keyword list");
+            try (var ps = connection.prepareStatement("SELECT quote_ident(?)")) {
+                for (String sample : samples) {
+                    ps.setString(1, sample);
+                    try (var rs = ps.executeQuery()) {
+                        rs.next();
+                        assertEquals(rs.getString(1), TenantScans.quoteIdent(sample, catalog.quotedKeywords()),
+                                "quote_ident mismatch for: " + sample);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test void keywordAndQuotedAliasesMaintainTenantProofParity() throws Exception {
+        compile("SELECT \"user\".id FROM vouchers \"user\" WHERE \"user\".tenant_id = :tenantId");
+        compile("SELECT value.id FROM vouchers value WHERE value.tenant_id = :tenantId");
+        compile("SELECT \"v\"\"1\".id FROM vouchers \"v\"\"1\" WHERE \"v\"\"1\".tenant_id = :tenantId");
+        assertTrue(rejected("SELECT \"user\".id FROM vouchers \"user\" WHERE :tenantId > 0")
+                .contains("public.vouchers as \"user\""));
+        assertTrue(rejected("SELECT \"v\"\"1\".id FROM vouchers \"v\"\"1\" WHERE :tenantId > 0")
+                .contains("public.vouchers as \"v\"\"1\""));
     }
 }

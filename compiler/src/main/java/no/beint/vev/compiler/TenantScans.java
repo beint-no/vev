@@ -25,15 +25,36 @@ final class TenantScans {
     record Scan(String relation, String alias, List<String> conjuncts) {}
     record Analysis(boolean writes, Set<TableUsage.Relation> relations) {}
 
-    private static final String SCANS = """
-            SELECT quote_ident(n->>'Schema') || '.' || quote_ident(n->>'Relation Name'), quote_ident(n->>'Alias'),
-                   n->>'Index Cond', n->>'Recheck Cond', n->>'Filter'
-            FROM jsonb_path_query(?::jsonb, 'strict $.**') n
-            WHERE jsonb_typeof(n) = 'object' AND n->>'Relation Name' IS NOT NULL AND n->>'Node Type' <> 'ModifyTable'
-              AND EXISTS (SELECT 1 FROM pg_attribute a
-                          WHERE a.attrelid = to_regclass(quote_ident(n->>'Schema') || '.' || quote_ident(n->>'Relation Name'))
-                            AND a.attname = 'tenant_id' AND a.attnum > 0 AND NOT a.attisdropped)
-            """;
+    /** Preloaded catalog snapshot for in-process tenant scan checks across a compile run. */
+    record Catalog(Set<TableUsage.Relation> tenantRelations, Set<String> quotedKeywords) {
+        private static final String QUERY = """
+                SELECT n.nspname, c.relname
+                FROM pg_attribute a
+                JOIN pg_class c ON c.oid = a.attrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE a.attname = 'tenant_id' AND a.attnum > 0 AND NOT a.attisdropped
+                UNION ALL
+                SELECT NULL, word FROM pg_get_keywords() WHERE catcode <> 'U'
+                """;
+
+        static Catalog load(Connection connection) throws SQLException {
+            Set<TableUsage.Relation> tenantRelations = new HashSet<>();
+            Set<String> quotedKeywords = new HashSet<>();
+            try (var statement = connection.createStatement(); var rows = statement.executeQuery(QUERY)) {
+                while (rows.next()) {
+                    String schema = rows.getString(1);
+                    String name = rows.getString(2);
+                    if (schema != null) tenantRelations.add(new TableUsage.Relation(schema, name));
+                    else quotedKeywords.add(name);
+                }
+            }
+            return new Catalog(Set.copyOf(tenantRelations), Set.copyOf(quotedKeywords));
+        }
+
+        boolean hasTenantColumn(String schema, String relationName) {
+            return tenantRelations.contains(new TableUsage.Relation(schema, relationName));
+        }
+    }
 
     private static final String MODIFIES = """
             SELECT quote_ident(n->>'Schema') || '.' || quote_ident(n->>'Relation Name'),
@@ -71,6 +92,10 @@ final class TenantScans {
      * and collects every relation referenced in PostgreSQL's plan.
      */
     static Analysis analyze(Connection connection, SqlSource source) throws SQLException {
+        return analyze(connection, source, null);
+    }
+
+    static Analysis analyze(Connection connection, SqlSource source, Catalog catalog) throws SQLException {
         boolean writes = source.cardinality().equals("exec")
                 || source.cardinality().equals("void")
                 || source.forceWrite()
@@ -90,19 +115,17 @@ final class TenantScans {
         if (!writes && planScan.hasWriteOrLock) writes = true;
         if (source.tenant() == null) return new Analysis(writes, Set.copyOf(relations));
         List<Scan> scans = new ArrayList<>();
-        if (planScan.hasNonModifyRelation) {
-            try (var statement = connection.prepareStatement(SCANS)) {
-                statement.setString(1, plan);
-                try (var result = statement.executeQuery()) {
-                    while (result.next()) {
-                        List<String> conjuncts = new ArrayList<>();
-                        for (int i = 3; i <= 5; i++) {
-                            String expr = result.getString(i);
-                            if (expr != null) conjuncts(expr, conjuncts);
-                        }
-                        scans.add(new Scan(result.getString(1), result.getString(2), conjuncts));
-                    }
-                }
+        if (!planScan.rawScans.isEmpty()) {
+            Catalog resolved = catalog != null ? catalog : Catalog.load(connection);
+            for (RawScan raw : planScan.rawScans) {
+                if (!resolved.hasTenantColumn(raw.schema, raw.relationName)) continue;
+                List<String> conjuncts = new ArrayList<>();
+                if (raw.indexCond != null) conjuncts(raw.indexCond, conjuncts);
+                if (raw.recheckCond != null) conjuncts(raw.recheckCond, conjuncts);
+                if (raw.filter != null) conjuncts(raw.filter, conjuncts);
+                String qualified = quoteIdent(raw.schema, resolved.quotedKeywords) + "."
+                        + quoteIdent(raw.relationName, resolved.quotedKeywords);
+                scans.add(new Scan(qualified, quoteIdent(raw.alias, resolved.quotedKeywords), conjuncts));
             }
         }
         Set<String> tenant = new HashSet<>();
@@ -327,27 +350,59 @@ final class TenantScans {
         return e.length() - 1;
     }
 
+    /** Exact PostgreSQL {@code quote_ident()} parity using {@code pg_get_keywords()}. */
+    static String quoteIdent(String ident, Set<String> quotedKeywords) {
+        if (ident == null) return null;
+        boolean safe = !ident.isEmpty() && isIdentStart(ident.charAt(0));
+        int quotes = 0;
+        for (int i = 0; i < ident.length(); i++) {
+            char c = ident.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) {
+                safe = false;
+                if (c == '"') quotes++;
+            }
+        }
+        if (safe && !quotedKeywords.contains(ident)) return ident;
+        var out = new StringBuilder(ident.length() + 2 + quotes);
+        out.append('"');
+        for (int i = 0; i < ident.length(); i++) {
+            char c = ident.charAt(i);
+            if (c == '"') out.append("\"\"");
+            else out.append(c);
+        }
+        return out.append('"').toString();
+    }
+
+    private static boolean isIdentStart(char c) {
+        return (c >= 'a' && c <= 'z') || c == '_';
+    }
+
+    record RawScan(String schema, String relationName, String alias,
+                   String indexCond, String recheckCond, String filter) {}
+
     record PlanScan(Set<TableUsage.Relation> relations, boolean hasWriteOrLock,
-                    boolean hasNonModifyRelation, boolean hasModifyTable) {}
+                    List<RawScan> rawScans, boolean hasModifyTable) {
+        boolean hasNonModifyRelation() { return !rawScans.isEmpty(); }
+    }
 
     /**
      * Scans PostgreSQL's {@code EXPLAIN (FORMAT JSON)} document in-process to collect every
-     * {@code (Schema, Relation Name)} pair and detect {@code ModifyTable}/{@code LockRows} nodes
-     * without extra database roundtrips.
+     * {@code (Schema, Relation Name)} pair, extract non-ModifyTable scan predicates, and detect
+     * {@code ModifyTable}/{@code LockRows} nodes without extra database roundtrips.
      */
     static PlanScan scanPlanJson(String json) {
         var scanner = new JsonPlanScanner(json);
         scanner.scanValue();
         return new PlanScan(scanner.relations, scanner.hasWriteOrLock,
-                scanner.hasNonModifyRelation, scanner.hasModifyTable);
+                scanner.rawScans, scanner.hasModifyTable);
     }
 
     private static final class JsonPlanScanner {
         private final String json;
         private int pos;
         final Set<TableUsage.Relation> relations = new java.util.TreeSet<>();
+        final List<RawScan> rawScans = new ArrayList<>();
         boolean hasWriteOrLock;
-        boolean hasNonModifyRelation;
         boolean hasModifyTable;
 
         JsonPlanScanner(String json) { this.json = json; }
@@ -374,9 +429,14 @@ final class TenantScans {
 
         private void scanObject() {
             pos++; // '{'
+            int scanInsertPos = rawScans.size();
             String schema = null;
             String relationName = null;
             String nodeType = null;
+            String alias = null;
+            String indexCond = null;
+            String recheckCond = null;
+            String filter = null;
             skipWhitespace();
             if (pos < json.length() && json.charAt(pos) == '}') { pos++; return; }
             while (pos < json.length()) {
@@ -391,6 +451,10 @@ final class TenantScans {
                         case "Schema" -> schema = str;
                         case "Relation Name" -> relationName = str;
                         case "Node Type" -> nodeType = str;
+                        case "Alias" -> alias = str;
+                        case "Index Cond" -> indexCond = str;
+                        case "Recheck Cond" -> recheckCond = str;
+                        case "Filter" -> filter = str;
                         default -> {}
                     }
                 }
@@ -403,8 +467,11 @@ final class TenantScans {
                 relations.add(new TableUsage.Relation(schema, relationName));
             }
             if (relationName != null && nodeType != null) {
-                if ("ModifyTable".equals(nodeType)) hasModifyTable = true;
-                else hasNonModifyRelation = true;
+                if ("ModifyTable".equals(nodeType)) {
+                    hasModifyTable = true;
+                } else if (schema != null) {
+                    rawScans.add(scanInsertPos, new RawScan(schema, relationName, alias, indexCond, recheckCond, filter));
+                }
             }
             if ("ModifyTable".equals(nodeType) || "LockRows".equals(nodeType)) {
                 hasWriteOrLock = true;

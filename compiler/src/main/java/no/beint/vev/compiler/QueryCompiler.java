@@ -45,6 +45,7 @@ public final class QueryCompiler {
         Map<String, String> seenSql = new LinkedHashMap<>();
         Map<String, PgType> domains = new java.util.TreeMap<>();
         List<Exception> failures = new ArrayList<>();
+        TenantScans.Catalog catalog = TenantScans.Catalog.load(connection);
         try (var files = Files.walk(queries)) {
             for (Path path : files.filter(p -> p.toString().endsWith(".sql")).sorted().toList()) {
                 // A rejected statement aborts an open describe transaction; the savepoint keeps later files checkable.
@@ -57,7 +58,7 @@ public final class QueryCompiler {
                     if (existing != null) {
                         throw SqlSource.error(path, "Duplicate SQL query: matches " + existing + "; reuse the existing query instead");
                     }
-                    Query query = describe(connection, source);
+                    Query query = describe(connection, source, catalog);
                     if (!source.domains().isEmpty()) {
                         Map<String, PgType> queryDomains = new java.util.TreeMap<>();
                         for (Value value : query.parameters) {
@@ -134,6 +135,10 @@ public final class QueryCompiler {
     }
 
     static Query describe(Connection connection, SqlSource source) throws SQLException {
+        return describe(connection, source, null);
+    }
+
+    static Query describe(Connection connection, SqlSource source, TenantScans.Catalog catalog) throws SQLException {
         try (var statement = connection.prepareStatement(source.sql())) {
             var parameterMetadata = statement.getParameterMetaData();
             if (parameterMetadata.getParameterCount() != source.parameters().size()) throw SqlSource.error(source.path(), "Parameter count differs from PostgreSQL");
@@ -215,7 +220,7 @@ public final class QueryCompiler {
                     checkUnboundedByteaColumns(connection, source, result, columns);
                 }
             }
-            TenantScans.Analysis analysis = TenantScans.analyze(connection, source);
+            TenantScans.Analysis analysis = TenantScans.analyze(connection, source, catalog);
             return new Query(source, List.copyOf(parameters.values()), List.copyOf(columns), analysis.writes(), analysis.relations());
         } catch (SQLException exception) {
             throw new SQLException(source.path() + ": PostgreSQL rejected query " + source.name() + " [SQLSTATE " + exception.getSQLState() + "]: " + exception.getMessage(), exception.getSQLState(), exception);
