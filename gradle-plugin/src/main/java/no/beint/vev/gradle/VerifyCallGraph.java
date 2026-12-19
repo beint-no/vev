@@ -227,13 +227,14 @@ public abstract class VerifyCallGraph extends DefaultTask {
         Set<String> escapedScopes = new TreeSet<>();
         Set<String> transactionalUses = new TreeSet<>();
 
+        ClassFile classFile = ClassFile.of();
         int classCount = 0;
         for (File dirFile : getClasses().getFiles()) {
             Path dir = dirFile.toPath();
             if (!Files.isDirectory(dir)) continue;
             try (var files = Files.walk(dir)) {
                 for (Path file : files.filter(p -> p.toString().endsWith(".class")).sorted().toList()) {
-                    var model = ClassFile.of().parse(Files.readAllBytes(file));
+                    var model = classFile.parse(Files.readAllBytes(file));
                     String owner = model.thisClass().asInternalName();
                     if (!matchesPrefix(owner, prefixes)) continue;
                     classCount++;
@@ -527,65 +528,77 @@ public abstract class VerifyCallGraph extends DefaultTask {
             }
         }
 
-        Map<MethodKey, Set<MethodKey>> expandedEdges = expand(normalEdges, subtypes, allMethods, asyncMethods);
-        Map<MethodKey, Set<MethodKey>> expandedIoEdges = expand(ioEdges, subtypes, allMethods, asyncMethods);
-        Map<MethodKey, Set<MethodKey>> expandedReadEdges = expand(readTraversalEdges, subtypes, allMethods, asyncMethods);
-        Map<MethodKey, Set<MethodKey>> expandedNoTenantEdges = expand(noTenantBindEdges, subtypes, allMethods, asyncMethods);
+        Map<String, Set<String>> transitiveSubtypesCache = new HashMap<>();
+        Map<MethodKey, List<MethodKey>> overridesCache = new HashMap<>();
+        Map<MethodKey, Set<MethodKey>> expandedEdges = expand(normalEdges, subtypes, allMethods, asyncMethods, transitiveSubtypesCache, overridesCache);
+        Map<MethodKey, Set<MethodKey>> expandedIoEdges = expand(ioEdges, subtypes, allMethods, asyncMethods, transitiveSubtypesCache, overridesCache);
+        Map<MethodKey, Set<MethodKey>> expandedReadEdges = expand(readTraversalEdges, subtypes, allMethods, asyncMethods, transitiveSubtypesCache, overridesCache);
+        Map<MethodKey, Set<MethodKey>> expandedNoTenantEdges = expand(noTenantBindEdges, subtypes, allMethods, asyncMethods, transitiveSubtypesCache, overridesCache);
 
         List<String> violations = new ArrayList<>();
 
         // 1. READ->WRITE
-        Map<String, String> readToWrite = new TreeMap<>();
-        for (var entry : readLambdas.entrySet()) {
-            for (var hit : allReachableDbCalls(entry.getKey(), expandedReadEdges, directReadTraversalDbCalls, WRITE_JOINERS).entrySet()) {
-                readToWrite.putIfAbsent(hit.getKey(), entry.getValue().getFirst() + " :: " + hit.getValue());
+        if (hasAnyCall(directReadTraversalDbCalls, WRITE_JOINERS)) {
+            Map<String, String> readToWrite = new TreeMap<>();
+            for (var entry : readLambdas.entrySet()) {
+                for (var hit : allReachableDbCalls(entry.getKey(), expandedReadEdges, directReadTraversalDbCalls, WRITE_JOINERS).entrySet()) {
+                    readToWrite.putIfAbsent(hit.getKey(), entry.getValue().getFirst() + " :: " + hit.getValue());
+                }
             }
+            readToWrite.forEach((target, trace) -> violations.add("READ->WRITE: " + target + "\n    " + trace));
         }
-        readToWrite.forEach((target, trace) -> violations.add("READ->WRITE: " + target + "\n    " + trace));
 
         // 2. ISOLATION-ELEVATION
-        Map<MethodKey, List<String>> rcLambdas = new LinkedHashMap<>();
-        readLambdas.forEach((k, v) -> { if (v.stream().anyMatch(s -> !s.contains("Repeatable"))) rcLambdas.put(k, v); });
-        writeLambdas.forEach((k, v) -> { if (v.stream().anyMatch(s -> !s.contains("Serializable"))) rcLambdas.putIfAbsent(k, v); });
-        Map<String, String> isoElevations = new TreeMap<>();
-        for (var entry : rcLambdas.entrySet()) {
-            for (var hit : allReachableDbCalls(entry.getKey(), expandedEdges, directDbCalls, ISOLATION_RAISERS).entrySet()) {
-                isoElevations.putIfAbsent(hit.getKey(), entry.getValue().getFirst() + " :: " + hit.getValue());
+        if (hasAnyCall(directDbCalls, ISOLATION_RAISERS)) {
+            Map<MethodKey, List<String>> rcLambdas = new LinkedHashMap<>();
+            readLambdas.forEach((k, v) -> { if (v.stream().anyMatch(s -> !s.contains("Repeatable"))) rcLambdas.put(k, v); });
+            writeLambdas.forEach((k, v) -> { if (v.stream().anyMatch(s -> !s.contains("Serializable"))) rcLambdas.putIfAbsent(k, v); });
+            Map<String, String> isoElevations = new TreeMap<>();
+            for (var entry : rcLambdas.entrySet()) {
+                for (var hit : allReachableDbCalls(entry.getKey(), expandedEdges, directDbCalls, ISOLATION_RAISERS).entrySet()) {
+                    isoElevations.putIfAbsent(hit.getKey(), entry.getValue().getFirst() + " :: " + hit.getValue());
+                }
             }
+            isoElevations.forEach((target, trace) -> violations.add("ISOLATION-ELEVATION: " + target + "\n    " + trace));
         }
-        isoElevations.forEach((target, trace) -> violations.add("ISOLATION-ELEVATION: " + target + "\n    " + trace));
 
         // 3. NESTED-ISOLATED
-        Map<MethodKey, List<String>> allTxLambdas = new LinkedHashMap<>(readLambdas);
-        allTxLambdas.putAll(writeLambdas);
-        Map<String, String> nestedIsolated = new TreeMap<>();
-        for (var entry : allTxLambdas.entrySet()) {
-            for (var hit : allReachableDbCalls(entry.getKey(), expandedEdges, directDbCalls, ISOLATED_CALLS).entrySet()) {
-                nestedIsolated.putIfAbsent(hit.getKey(), entry.getValue().getFirst() + " :: " + hit.getValue());
+        if (hasAnyCall(directDbCalls, ISOLATED_CALLS)) {
+            Map<MethodKey, List<String>> allTxLambdas = new LinkedHashMap<>(readLambdas);
+            allTxLambdas.putAll(writeLambdas);
+            Map<String, String> nestedIsolated = new TreeMap<>();
+            for (var entry : allTxLambdas.entrySet()) {
+                for (var hit : allReachableDbCalls(entry.getKey(), expandedEdges, directDbCalls, ISOLATED_CALLS).entrySet()) {
+                    nestedIsolated.putIfAbsent(hit.getKey(), entry.getValue().getFirst() + " :: " + hit.getValue());
+                }
             }
+            nestedIsolated.forEach((target, trace) -> violations.add("NESTED-ISOLATED: " + target + "\n    " + trace));
         }
-        nestedIsolated.forEach((target, trace) -> violations.add("NESTED-ISOLATED: " + target + "\n    " + trace));
 
         // 4. ESCAPED-SCOPE
         escapedScopes.forEach(s -> violations.add("ESCAPED-SCOPE: " + s));
 
         // 5. SCHEDULED-NO-TENANT
-        Map<String, String> scheduledNoTenant = new TreeMap<>();
-        for (MethodKey entry : entryPointMethods) {
-            for (var hit : allReachableDbCalls(entry, expandedNoTenantEdges, directAmbientTenant, AMBIENT_TENANT_DB).entrySet()) {
-                scheduledNoTenant.putIfAbsent(entry.shortName() + " -> " + hit.getKey(), hit.getValue());
+        if (!directAmbientTenant.isEmpty()) {
+            Map<String, String> scheduledNoTenant = new TreeMap<>();
+            for (MethodKey entry : entryPointMethods) {
+                for (var hit : allReachableDbCalls(entry, expandedNoTenantEdges, directAmbientTenant, AMBIENT_TENANT_DB).entrySet()) {
+                    scheduledNoTenant.putIfAbsent(entry.shortName() + " -> " + hit.getKey(), hit.getValue());
+                }
             }
+            scheduledNoTenant.forEach((target, trace) -> violations.add("SCHEDULED-NO-TENANT: " + target + "\n    " + trace));
         }
-        scheduledNoTenant.forEach((target, trace) -> violations.add("SCHEDULED-NO-TENANT: " + target + "\n    " + trace));
 
         // 6. NESTED-EXPLICIT-TENANT
-        Map<String, String> nestedExplicitTenant = new TreeMap<>();
-        for (var entry : tenantLambdas.entrySet()) {
-            for (var hit : allReachableDbCalls(entry.getKey(), expandedEdges, directExplicitTenant, EXPLICIT_TENANT_LABELS).entrySet()) {
-                nestedExplicitTenant.putIfAbsent(hit.getKey(), entry.getValue().getFirst() + " :: " + hit.getValue());
+        if (!directExplicitTenant.isEmpty()) {
+            Map<String, String> nestedExplicitTenant = new TreeMap<>();
+            for (var entry : tenantLambdas.entrySet()) {
+                for (var hit : allReachableDbCalls(entry.getKey(), expandedEdges, directExplicitTenant, EXPLICIT_TENANT_LABELS).entrySet()) {
+                    nestedExplicitTenant.putIfAbsent(hit.getKey(), entry.getValue().getFirst() + " :: " + hit.getValue());
+                }
             }
+            nestedExplicitTenant.forEach((target, trace) -> violations.add("NESTED-EXPLICIT-TENANT: " + target + "\n    " + trace));
         }
-        nestedExplicitTenant.forEach((target, trace) -> violations.add("NESTED-EXPLICIT-TENANT: " + target + "\n    " + trace));
 
         // 7. SPRING-TRANSACTIONAL
         transactionalUses.forEach(s -> violations.add("SPRING-TRANSACTIONAL: " + s + " is annotated with @Transactional; use Vev Db instead"));
@@ -779,31 +792,71 @@ public abstract class VerifyCallGraph extends DefaultTask {
         return false;
     }
 
+    private static boolean hasAnyCall(Map<MethodKey, Set<String>> directCalls, Set<String> targets) {
+        for (Set<String> calls : directCalls.values()) {
+            if (!Collections.disjoint(calls, targets)) return true;
+        }
+        return false;
+    }
+
+    private static Set<String> transitiveSubtypes(
+            String owner,
+            Map<String, Set<String>> subtypes,
+            Map<String, Set<String>> cache) {
+        Set<String> cached = cache.get(owner);
+        if (cached != null) return cached;
+        Set<String> direct = subtypes.get(owner);
+        if (direct == null || direct.isEmpty()) {
+            cache.put(owner, Set.of());
+            return Set.of();
+        }
+        Set<String> seen = new HashSet<>();
+        Deque<String> q = new ArrayDeque<>(direct);
+        while (!q.isEmpty()) {
+            String sub = q.poll();
+            if (!seen.add(sub)) continue;
+            Set<String> next = subtypes.get(sub);
+            if (next != null) q.addAll(next);
+        }
+        cache.put(owner, seen);
+        return seen;
+    }
+
     private static Map<MethodKey, Set<MethodKey>> expand(
             Map<MethodKey, Set<MethodKey>> edges,
             Map<String, Set<String>> subtypes,
             Set<MethodKey> allMethods,
-            Set<MethodKey> asyncMethods
+            Set<MethodKey> asyncMethods,
+            Map<String, Set<String>> transitiveSubtypesCache,
+            Map<MethodKey, List<MethodKey>> overridesCache
     ) {
-        Map<MethodKey, Set<MethodKey>> out = new HashMap<>();
+        Map<MethodKey, Set<MethodKey>> out = HashMap.newHashMap(edges.size());
         for (var e : edges.entrySet()) {
             String callerOwner = e.getKey().owner;
-            Set<MethodKey> targets = new HashSet<>();
-            for (MethodKey t : e.getValue()) {
+            Set<MethodKey> rawTargets = e.getValue();
+            Set<MethodKey> targets = HashSet.newHashSet(rawTargets.size());
+            for (MethodKey t : rawTargets) {
                 // Cross-class calls to @Async methods dispatch to another thread and do not inherit the active transaction.
                 if (callerOwner.equals(t.owner) || !asyncMethods.contains(t)) {
                     targets.add(t);
                 }
-                Deque<String> q = new ArrayDeque<>(subtypes.getOrDefault(t.owner, Set.of()));
-                Set<String> seen = new HashSet<>();
-                while (!q.isEmpty()) {
-                    String sub = q.poll();
-                    if (!seen.add(sub)) continue;
-                    MethodKey subMk = new MethodKey(sub, t.name, t.desc);
-                    if (allMethods.contains(subMk) && (callerOwner.equals(sub) || !asyncMethods.contains(subMk))) {
+                if (!subtypes.containsKey(t.owner)) continue;
+                List<MethodKey> overrides = overridesCache.computeIfAbsent(t, key -> {
+                    Set<String> allSubs = transitiveSubtypes(key.owner, subtypes, transitiveSubtypesCache);
+                    List<MethodKey> found = null;
+                    for (String sub : allSubs) {
+                        MethodKey subMk = new MethodKey(sub, key.name, key.desc);
+                        if (allMethods.contains(subMk)) {
+                            if (found == null) found = new ArrayList<>();
+                            found.add(subMk);
+                        }
+                    }
+                    return found != null ? found : List.of();
+                });
+                for (MethodKey subMk : overrides) {
+                    if (callerOwner.equals(subMk.owner) || !asyncMethods.contains(subMk)) {
                         targets.add(subMk);
                     }
-                    q.addAll(subtypes.getOrDefault(sub, Set.of()));
                 }
             }
             out.put(e.getKey(), targets);

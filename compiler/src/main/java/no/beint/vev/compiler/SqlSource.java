@@ -17,16 +17,33 @@ public record SqlSource(Path path, String name, String cardinality, String sql,
                         String positionalSql, boolean customPlan, boolean forceWrite, boolean allowBlob,
                         boolean allowUnorderedLimit) {
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z][A-Za-z0-9_]*");
-    private static final String DIRECTIVES = "(?:name|nullable|notnull|type|enum|scope|plan|access|allow):.*";
+    private static final Pattern DIRECTIVES = Pattern.compile("(?:name|nullable|notnull|type|enum|scope|plan|access|allow):.*");
+    private static final Pattern DOLLAR_TAG = Pattern.compile("\\$(?:[A-Za-z_][A-Za-z0-9_]*)?\\$");
+    private static final Pattern WHITESPACE = Pattern.compile("\\s+");
+    private static final Pattern COMMA_OR_SPACE = Pattern.compile("[ ,]+");
+    private static final Set<String> SINGLETON_DIRECTIVES = Set.of("name", "scope", "plan", "access");
+    private static final Set<String> CARDINALITIES = Set.of(":many", ":one", ":optional", ":stream", ":exec", ":void");
+    private static final Set<String> QUERY_STARTS = Set.of("SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE", "VALUES");
+    private static final Set<String> STATEMENT_KEYWORDS = Set.of("SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "VALUES");
+    private static final Set<String> NON_SELECT_STATEMENTS = Set.of("INSERT", "UPDATE", "DELETE", "MERGE", "VALUES");
+    private static final Set<String> PROJECTION_END = Set.of("FROM", "INTO", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "EXCEPT", "INTERSECT");
+    private static final Set<String> WILDCARD_PRECEDERS = Set.of("SELECT", "RETURNING", "DISTINCT", "ALL", ",", ".");
+    private static final Set<String> FROM_OR_INTO = Set.of("FROM", "INTO");
+    private static final Set<String> EXEC_OR_VOID = Set.of("exec", "void");
+    private static final Set<String> BUILTIN_TYPES = Set.of("Int", "Long", "Short", "String", "Boolean", "Float", "Double", "ByteArray", "List", "Array", "Unit", "Any", "Nothing", "JvmInline");
+    private static final Set<String> COMPLEX_NULLABILITY = Set.of("WITH", "GROUP", "UNION", "EXCEPT", "INTERSECT", "VALUES", "TABLE");
+    private static final Set<String> OUTER_JOINS = Set.of("LEFT", "RIGHT", "FULL");
+    private static final Set<String> OUTER_OR_JOIN = Set.of("OUTER", "JOIN");
+    private static final List<String> COUNT_STAR = List.of("COUNT", "(", "*", ")");
 
     /** Returns the directive without its prefix, or null for an ordinary comment. */
     private static String directive(Path path, String comment) {
         if (!comment.startsWith("vev.")) {
-            if (comment.matches(DIRECTIVES)) throw error(path, "Prefix Vev directives with vev.: -- vev." + comment);
+            if (DIRECTIVES.matcher(comment).matches()) throw error(path, "Prefix Vev directives with vev.: -- vev." + comment);
             return null;
         }
         String value = comment.substring(4);
-        if (!value.matches(DIRECTIVES)) throw error(path, "Unknown Vev directive: " + comment);
+        if (!DIRECTIVES.matcher(value).matches()) throw error(path, "Unknown Vev directive: " + comment);
         return value;
     }
 
@@ -53,7 +70,6 @@ public record SqlSource(Path path, String name, String cardinality, String sql,
         String name = null;
         String cardinality = null;
         String tenant = "tenantId";
-        boolean scopeDeclared = false;
         boolean customPlan = false;
         boolean forceWrite = false;
         boolean allowBlob = false;
@@ -76,34 +92,32 @@ public record SqlSource(Path path, String name, String cardinality, String sql,
             sqlStart = end;
             if (text == null) continue;
             String key = text.substring(0, text.indexOf(':'));
-            if (Set.of("name", "scope", "plan", "access").contains(key) && !singletonDirectives.add(key)) {
+            if (SINGLETON_DIRECTIVES.contains(key) && !singletonDirectives.add(key)) {
                 throw error(path, "Duplicate " + key + " directive");
             }
             if (text.startsWith("name:")) {
-                if (name != null) throw error(path, "Duplicate name directive");
-                String[] parts = text.substring(5).strip().split("\\s+");
-                if (parts.length != 2 || !Set.of(":many", ":one", ":optional", ":stream", ":exec", ":void").contains(parts[1])) {
+                String[] parts = WHITESPACE.split(text.substring(5).strip());
+                if (parts.length != 2 || !CARDINALITIES.contains(parts[1])) {
                     throw error(path, "Use -- vev.name: queryName :many|:one|:optional|:stream|:exec|:void");
                 }
                 name = identifier(path, parts[0]);
                 cardinality = parts[1].substring(1);
             } else if (text.startsWith("nullable:")) {
-                for (String value : text.substring(9).strip().split("[ ,]+")) nullable.add(identifier(path, value));
+                for (String value : COMMA_OR_SPACE.split(text.substring(9).strip())) nullable.add(identifier(path, value));
             } else if (text.startsWith("notnull:")) {
-                for (String value : text.substring(8).strip().split("[ ,]+")) notNull.add(identifier(path, value));
+                for (String value : COMMA_OR_SPACE.split(text.substring(8).strip())) notNull.add(identifier(path, value));
             } else if (text.startsWith("enum:")) {
-                String[] parts = text.substring(5).strip().split("\\s+");
+                String[] parts = WHITESPACE.split(text.substring(5).strip());
                 if (parts.length != 2) throw error(path, "Use -- vev.enum: parameterOrColumn fully.qualified.KotlinEnum");
                 String previous = enums.put(identifier(path, parts[0]), enumName(path, parts[1]));
                 if (previous != null) throw error(path, "Duplicate enum declaration: " + parts[0]);
             } else if (text.startsWith("type:")) {
-                String[] parts = text.substring(5).strip().split("\\s+");
+                String[] parts = WHITESPACE.split(text.substring(5).strip());
                 if (parts.length != 2) throw error(path, "Use -- vev.type: parameterOrColumn DomainType");
                 String previous = domains.put(identifier(path, parts[0]), typeName(path, parts[1]));
                 if (previous != null) throw error(path, "Duplicate type declaration: " + parts[0]);
             } else if (text.startsWith("scope:")) {
-                if (scopeDeclared || !text.substring(6).strip().equals("global")) throw error(path, "Use -- vev.scope: global once to opt out of tenant binding");
-                scopeDeclared = true;
+                if (!text.substring(6).strip().equals("global")) throw error(path, "Use -- vev.scope: global once to opt out of tenant binding");
                 tenant = null;
             } else if (text.startsWith("access:")) {
                 if (!text.substring(7).strip().equals("write")) throw error(path, "Use -- vev.access: write to require a write scope");
@@ -111,7 +125,7 @@ public record SqlSource(Path path, String name, String cardinality, String sql,
             } else if (text.startsWith("allow:")) {
                 String raw = text.substring(6).strip();
                 if (raw.isEmpty()) throw error(path, "Use -- vev.allow: blob and/or unordered-limit");
-                for (String value : raw.split("[ ,]+")) {
+                for (String value : COMMA_OR_SPACE.split(raw)) {
                     switch (value) {
                         case "blob" -> allowBlob = true;
                         case "unordered-limit" -> allowUnorderedLimit = true;
@@ -130,9 +144,10 @@ public record SqlSource(Path path, String name, String cardinality, String sql,
         }
         List<String> parameters = new ArrayList<>();
         List<String> tokens = new ArrayList<>();
-        StringBuilder sql = new StringBuilder();
+        int remaining = Math.max(16, source.length() - sqlStart);
+        StringBuilder sql = new StringBuilder(remaining);
         // The same SQL with $n placeholders, for EXPLAIN (GENERIC_PLAN) outside JDBC's ? rewriting.
-        StringBuilder positional = new StringBuilder();
+        StringBuilder positional = new StringBuilder(remaining);
         boolean terminated = false;
         for (int i = sqlStart; i < source.length();) {
             char c = source.charAt(i);
@@ -170,7 +185,7 @@ public record SqlSource(Path path, String name, String cardinality, String sql,
                 continue;
             }
             if (c == '$') {
-                var match = Pattern.compile("\\$(?:[A-Za-z_][A-Za-z0-9_]*)?\\$").matcher(source.substring(i));
+                var match = DOLLAR_TAG.matcher(source).region(i, source.length());
                 if (match.lookingAt()) {
                     String delimiter = match.group();
                     int end = source.indexOf(delimiter, i + delimiter.length());
@@ -203,7 +218,7 @@ public record SqlSource(Path path, String name, String cardinality, String sql,
             positional.append(c);
             tokens.add(String.valueOf(c)); i++;
         }
-        if (tokens.isEmpty() || !Set.of("SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE", "VALUES").contains(tokens.getFirst())) {
+        if (tokens.isEmpty() || !QUERY_STARTS.contains(tokens.getFirst())) {
             throw error(path, "Queries must be SELECT, WITH, VALUES, INSERT, UPDATE, DELETE, or MERGE");
         }
         int depth = 0;
@@ -223,13 +238,13 @@ public record SqlSource(Path path, String name, String cardinality, String sql,
                     returningAliasesEnd = i;
                     returningAliases = false;
                 }
-                if (statement == null && Set.of("SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "VALUES").contains(token)) statement = token;
+                if (statement == null && STATEMENT_KEYWORDS.contains(token)) statement = token;
                 if (token.equals("RETURNING") || token.equals("SELECT") && "SELECT".equals(statement)) projection = true;
-                if (Set.of("FROM", "INTO", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "EXCEPT", "INTERSECT").contains(token)) projection = false;
+                if (PROJECTION_END.contains(token)) projection = false;
                 if (projection && token.equals("*") && i > 0
                         && (i == returningAliasesEnd + 1
-                        || Set.of("SELECT", "RETURNING", "DISTINCT", "ALL", ",", ".").contains(tokens.get(i - 1))
-                        || i + 1 < tokens.size() && Set.of("FROM", "INTO").contains(tokens.get(i + 1)))) {
+                        || WILDCARD_PRECEDERS.contains(tokens.get(i - 1))
+                        || i + 1 < tokens.size() && FROM_OR_INTO.contains(tokens.get(i + 1)))) {
                     throw error(path, "List returned columns explicitly; SELECT/RETURNING * is not a stable query contract");
                 }
                 if (token.equals("ORDER") && i + 1 < tokens.size() && tokens.get(i + 1).equals("BY")) {
@@ -261,8 +276,8 @@ public record SqlSource(Path path, String name, String cardinality, String sql,
                         + " never an array index. Use :" + parameter + "::int for an index or :" + parameter + "::text for a key");
             }
         }
-        if (!new LinkedHashSet<>(parameters).containsAll(nullable)) throw error(path, "nullable names an unknown parameter");
-        if (!notNull.isEmpty() && Set.of("exec", "void").contains(cardinality)) throw error(path, "notnull requires a result set");
+        if (!nullable.isEmpty() && !new LinkedHashSet<>(parameters).containsAll(nullable)) throw error(path, "nullable names an unknown parameter");
+        if (!notNull.isEmpty() && EXEC_OR_VOID.contains(cardinality)) throw error(path, "notnull requires a result set");
         if (tenant != null && (!parameters.contains(tenant) || nullable.contains(tenant) || domains.containsKey(tenant))) throw error(path, "Tenant queries require a non-null :tenantId parameter; use -- vev.scope: global for global SQL");
         if (parameters.size() > 65535) throw error(path, "PostgreSQL supports at most 65535 bind positions");
         boolean effectiveCustomPlan = customPlan || needsCustomPlan(tokens, parameters, nullable);
@@ -305,7 +320,7 @@ public record SqlSource(Path path, String name, String cardinality, String sql,
                 continue;
             }
             if (c == '$') {
-                var match = Pattern.compile("\\$(?:[A-Za-z_][A-Za-z0-9_]*)?\\$").matcher(sql.substring(i));
+                var match = DOLLAR_TAG.matcher(sql).region(i, sql.length());
                 if (match.lookingAt()) {
                     String delimiter = match.group();
                     int end = sql.indexOf(delimiter, i + delimiter.length());
@@ -448,7 +463,7 @@ public record SqlSource(Path path, String name, String cardinality, String sql,
         while (i < tokens.size()) {
             String t = tokens.get(i);
             if (t.equals("IS") || t.equals("OR") || t.equals("AND") || t.equals(")") || t.equals(",")
-                    || t.equals("=") || t.equals("<>") || t.equals("!=") || t.equals("<") || t.equals(">")
+                    || t.equals("=") || t.equals("!") || t.equals("<") || t.equals(">")
                     || t.equals("THEN") || t.equals("ELSE") || t.equals("END") || t.equals("AS")
                     || t.equals("FROM") || t.equals("WHERE") || t.equals("ORDER") || t.equals("GROUP")
                     || t.equals("LIMIT") || t.equals("OFFSET") || t.equals("HAVING") || t.equals("::")) {
@@ -514,7 +529,7 @@ public record SqlSource(Path path, String name, String cardinality, String sql,
 
     static String typeName(Path path, String name) {
         identifier(path, name);
-        if (!Character.isUpperCase(name.charAt(0)) || Set.of("Int", "Long", "Short", "String", "Boolean", "Float", "Double", "ByteArray", "List", "Array", "Unit", "Any", "Nothing", "JvmInline").contains(name)) {
+        if (!Character.isUpperCase(name.charAt(0)) || BUILTIN_TYPES.contains(name)) {
             throw error(path, "Generated types must start uppercase and must not shadow Kotlin built-in types: " + name);
         }
         return name;
@@ -523,12 +538,11 @@ public record SqlSource(Path path, String name, String cardinality, String sql,
     /** Only a single plain SELECT can inherit NOT NULL from origin columns. Other shapes are conservative. */
     boolean directNullability() {
         if (!tokens.getFirst().equals("SELECT")) return false;
-        if (tokens.stream().filter("SELECT"::equals).count() != 1) return false;
-        for (int i = 0; i < tokens.size(); i++) {
+        for (int i = 1; i < tokens.size(); i++) {
             String token = tokens.get(i);
-            if (Set.of("WITH", "GROUP", "UNION", "EXCEPT", "INTERSECT", "VALUES", "TABLE").contains(token)) return false;
-            if (Set.of("LEFT", "RIGHT", "FULL").contains(token) && i + 1 < tokens.size()
-                    && Set.of("OUTER", "JOIN").contains(tokens.get(i + 1))) return false;
+            if (token.equals("SELECT") || COMPLEX_NULLABILITY.contains(token)) return false;
+            if (OUTER_JOINS.contains(token) && i + 1 < tokens.size()
+                    && OUTER_OR_JOIN.contains(tokens.get(i + 1))) return false;
         }
         return true;
     }
@@ -553,7 +567,7 @@ public record SqlSource(Path path, String name, String cardinality, String sql,
             if (SET_OPERATIONS.contains(t)) return false;
             if (selectIndex < 0) {
                 if (t.equals("SELECT")) selectIndex = i;
-                else if (Set.of("INSERT", "UPDATE", "DELETE", "MERGE", "VALUES").contains(t)) return false;
+                else if (NON_SELECT_STATEMENTS.contains(t)) return false;
             }
         }
         if (selectIndex < 0) return false;
@@ -666,7 +680,7 @@ public record SqlSource(Path path, String name, String cardinality, String sql,
         if (expression.size() >= 2 && expression.get(expression.size() - 2).equals("AS")) {
             expression = expression.subList(0, expression.size() - 2);
         }
-        if (expression.equals(List.of("COUNT", "(", "*", ")"))) return true;
+        if (expression.equals(COUNT_STAR)) return true;
         if (expression.size() < 3 || !expression.getFirst().equals("EXISTS") || !expression.get(1).equals("(")) return false;
         int depth = 0;
         for (int i = 1; i < expression.size(); i++) {

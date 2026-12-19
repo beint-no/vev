@@ -563,4 +563,42 @@ class TransactionTest {
             return null;
         });
     }
+
+    @Test void precomputedAndOverrideSetupSqlCoverReadWriteAndElevatedIsolation() {
+        Fixture f = new Fixture();
+        Db db = Db.builder(f.source)
+                .queryTimeout(Duration.ofSeconds(30))
+                .lockTimeout(Duration.ofSeconds(2))
+                .build();
+        db.read(tx -> 1);
+        db.write(tx -> 2);
+        db.readRepeatable(tx -> 3);
+        db.withTimeout(null).write(tx -> 4);
+        assertEquals(List.of(
+                "SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = 30000; SET LOCAL lock_timeout = 2000",
+                "SET LOCAL statement_timeout = 30000; SET LOCAL lock_timeout = 2000",
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY; SET LOCAL statement_timeout = 30000; SET LOCAL lock_timeout = 2000",
+                "SET LOCAL statement_timeout = 0; SET LOCAL lock_timeout = 2000"), f.statements);
+    }
+
+    @Test void bindingsCloseIsIdempotentAndFreesEachArrayOnce() throws Exception {
+        AtomicInteger freeCount = new AtomicInteger();
+        java.sql.Array array = (java.sql.Array) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] {java.sql.Array.class}, (p, m, a) -> {
+            if (m.getName().equals("free")) { freeCount.incrementAndGet(); return null; }
+            throw new UnsupportedOperationException(m.getName());
+        });
+        Connection conn = (Connection) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] {Connection.class}, (p, m, a) -> {
+            if (m.getName().equals("createArrayOf")) return array;
+            throw new UnsupportedOperationException(m.getName());
+        });
+        PreparedStatement stmt = (PreparedStatement) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] {PreparedStatement.class}, (p, m, a) -> {
+            if (m.getName().equals("setArray")) return null;
+            throw new UnsupportedOperationException(m.getName());
+        });
+        Bindings bindings = new Bindings(conn, stmt);
+        bindings.array(1, "int4", new Integer[] {1, 2});
+        bindings.close();
+        bindings.close();
+        assertEquals(1, freeCount.get());
+    }
 }
