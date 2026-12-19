@@ -156,8 +156,8 @@ public abstract class VerifyCallGraph extends DefaultTask {
     }
 
     private record PendingLambda(MethodKey target, String indyDesc) {}
-    private record PublishedEvent(MethodKey caller, String eventType, boolean earlyReturnIfReadOnly) {}
-    private record RunBlockingCall(MethodKey caller, String suspendLambdaOwner, boolean earlyReturnIfReadOnly) {}
+    private record PublishedEvent(MethodKey caller, String eventType) {}
+    private record RunBlockingCall(MethodKey caller, String suspendLambdaOwner) {}
 
     @InputFiles @IgnoreEmptyDirectories @PathSensitive(PathSensitivity.RELATIVE)
     public abstract ConfigurableFileCollection getClasses();
@@ -203,9 +203,9 @@ public abstract class VerifyCallGraph extends DefaultTask {
         }
 
         Map<MethodKey, Set<MethodKey>> normalEdges = new HashMap<>();
-        Map<MethodKey, Set<MethodKey>> ioEdges = new HashMap<>();
-        Map<MethodKey, Set<MethodKey>> readTraversalEdges = new HashMap<>();
-        Map<MethodKey, Set<MethodKey>> noTenantBindEdges = new HashMap<>();
+        Map<MethodKey, Set<MethodKey>> ioOnlyEdges = new HashMap<>();
+        Map<MethodKey, Set<MethodKey>> noTenantBindOverrides = new HashMap<>();
+        Set<MethodKey> earlyReturnReadOnlyMethods = new HashSet<>();
         Map<MethodKey, Set<String>> directDbCalls = new HashMap<>();
         Map<MethodKey, Set<String>> directReadTraversalDbCalls = new HashMap<>();
         Map<MethodKey, Set<String>> directAmbientTenant = new HashMap<>();
@@ -296,7 +296,11 @@ public abstract class VerifyCallGraph extends DefaultTask {
                         if (codeOpt.isEmpty()) continue;
                         List<CodeElement> elements = codeOpt.get().elementList();
                         boolean earlyReturnIfReadOnly = hasEarlyReturnWhenNotInWriteTransaction(elements);
+                        if (earlyReturnIfReadOnly) earlyReturnReadOnlyMethods.add(mk);
 
+                        Set<MethodKey> methodNormalEdges = null;
+                        Set<MethodKey> methodNoTenantEdges = null;
+                        boolean hasNoTenantOverride = false;
                         Map<Integer, String> localTypes = initialLocalTypes(owner, method.flags().has(AccessFlag.STATIC), method.methodTypeSymbol());
                         String lastRefType = null;
                         List<PendingLambda> pendingLambdas = new ArrayList<>();
@@ -367,7 +371,7 @@ public abstract class VerifyCallGraph extends DefaultTask {
 
                                 if (APPLICATION_EVENT_PUBLISHERS.contains(targetOwner) && targetName.equals("publishEvent")) {
                                     if (lastRefType != null && !lastRefType.equals("java/lang/Object")) {
-                                        publishedEvents.add(new PublishedEvent(mk, lastRefType, earlyReturnIfReadOnly));
+                                        publishedEvents.add(new PublishedEvent(mk, lastRefType));
                                     }
                                 }
                                 if (targetOwner.equals("kotlin/jvm/internal/Intrinsics")
@@ -415,7 +419,7 @@ public abstract class VerifyCallGraph extends DefaultTask {
                                         // but still holds an open DB connection while running.
                                         for (PendingLambda pl : pendingLambdas) {
                                             ioTxLambdas.computeIfAbsent(pl.target, k -> new ArrayList<>()).add(mk.shortName() + " [" + targetName + "]");
-                                            ioEdges.computeIfAbsent(mk, k -> new HashSet<>()).add(pl.target);
+                                            ioOnlyEdges.computeIfAbsent(mk, k -> new HashSet<>()).add(pl.target);
                                         }
                                         pendingLambdas.clear();
                                     } else {
@@ -436,13 +440,14 @@ public abstract class VerifyCallGraph extends DefaultTask {
                                                     tenantLambdas.computeIfAbsent(pl.target, k -> new ArrayList<>()).add(mk.shortName() + " [" + targetName + "]");
                                                 }
                                                 if (!targetName.equals("afterCommit") && !targetName.equals("afterCompletion")) {
-                                                    normalEdges.computeIfAbsent(mk, k -> new HashSet<>()).add(pl.target);
-                                                    ioEdges.computeIfAbsent(mk, k -> new HashSet<>()).add(pl.target);
-                                                    if (!earlyReturnIfReadOnly) {
-                                                        readTraversalEdges.computeIfAbsent(mk, k -> new HashSet<>()).add(pl.target);
+                                                    if (isExplicitTenant && !hasNoTenantOverride) {
+                                                        hasNoTenantOverride = true;
+                                                        methodNoTenantEdges = methodNormalEdges != null ? new HashSet<>(methodNormalEdges) : new HashSet<>();
                                                     }
-                                                    if (!isExplicitTenant) {
-                                                        noTenantBindEdges.computeIfAbsent(mk, k -> new HashSet<>()).add(pl.target);
+                                                    if (methodNormalEdges == null) methodNormalEdges = new HashSet<>();
+                                                    methodNormalEdges.add(pl.target);
+                                                    if (hasNoTenantOverride && !isExplicitTenant) {
+                                                        methodNoTenantEdges.add(pl.target);
                                                     }
                                                 }
                                             }
@@ -452,13 +457,14 @@ public abstract class VerifyCallGraph extends DefaultTask {
                                 } else if (matchesPrefix(targetOwner, prefixes)) {
                                     boolean bindsTenant = tenantBinders.contains(targetOwner + "." + targetName);
                                     MethodKey targetMk = new MethodKey(targetOwner, targetName, targetDesc);
-                                    normalEdges.computeIfAbsent(mk, k -> new HashSet<>()).add(targetMk);
-                                    ioEdges.computeIfAbsent(mk, k -> new HashSet<>()).add(targetMk);
-                                    if (!earlyReturnIfReadOnly) {
-                                        readTraversalEdges.computeIfAbsent(mk, k -> new HashSet<>()).add(targetMk);
+                                    if (bindsTenant && !hasNoTenantOverride) {
+                                        hasNoTenantOverride = true;
+                                        methodNoTenantEdges = methodNormalEdges != null ? new HashSet<>(methodNormalEdges) : new HashSet<>();
                                     }
-                                    if (!bindsTenant) {
-                                        noTenantBindEdges.computeIfAbsent(mk, k -> new HashSet<>()).add(targetMk);
+                                    if (methodNormalEdges == null) methodNormalEdges = new HashSet<>();
+                                    methodNormalEdges.add(targetMk);
+                                    if (hasNoTenantOverride && !bindsTenant) {
+                                        methodNoTenantEdges.add(targetMk);
                                     }
                                     if (targetName.equals("<init>")) {
                                         pendingSuspendLambdaOwner = targetOwner;
@@ -466,29 +472,26 @@ public abstract class VerifyCallGraph extends DefaultTask {
                                     if (!pendingLambdas.isEmpty() && !targetName.equals("execute") && !targetName.equals("submit")
                                             && !targetName.equals("afterCommit") && !targetName.equals("afterCompletion")) {
                                         for (PendingLambda pl : pendingLambdas) {
-                                            normalEdges.computeIfAbsent(mk, k -> new HashSet<>()).add(pl.target);
-                                            ioEdges.computeIfAbsent(mk, k -> new HashSet<>()).add(pl.target);
-                                            if (!earlyReturnIfReadOnly) {
-                                                readTraversalEdges.computeIfAbsent(mk, k -> new HashSet<>()).add(pl.target);
-                                            }
-                                            if (!bindsTenant) {
-                                                noTenantBindEdges.computeIfAbsent(mk, k -> new HashSet<>()).add(pl.target);
+                                            methodNormalEdges.add(pl.target);
+                                            if (hasNoTenantOverride && !bindsTenant) {
+                                                methodNoTenantEdges.add(pl.target);
                                             }
                                         }
                                         pendingLambdas.clear();
                                     }
                                 } else if (isSynchronousLambdaInvoker(targetOwner, targetName)) {
-                                    for (PendingLambda pl : pendingLambdas) {
-                                        normalEdges.computeIfAbsent(mk, k -> new HashSet<>()).add(pl.target);
-                                        ioEdges.computeIfAbsent(mk, k -> new HashSet<>()).add(pl.target);
-                                        if (!earlyReturnIfReadOnly) {
-                                            readTraversalEdges.computeIfAbsent(mk, k -> new HashSet<>()).add(pl.target);
+                                    if (!pendingLambdas.isEmpty()) {
+                                        if (methodNormalEdges == null) methodNormalEdges = new HashSet<>();
+                                        for (PendingLambda pl : pendingLambdas) {
+                                            methodNormalEdges.add(pl.target);
+                                            if (hasNoTenantOverride) {
+                                                methodNoTenantEdges.add(pl.target);
+                                            }
                                         }
-                                        noTenantBindEdges.computeIfAbsent(mk, k -> new HashSet<>()).add(pl.target);
+                                        pendingLambdas.clear();
                                     }
-                                    pendingLambdas.clear();
                                     if (targetOwner.equals("kotlinx/coroutines/BuildersKt") && pendingSuspendLambdaOwner != null) {
-                                        runBlockingCalls.add(new RunBlockingCall(mk, pendingSuspendLambdaOwner, earlyReturnIfReadOnly));
+                                        runBlockingCalls.add(new RunBlockingCall(mk, pendingSuspendLambdaOwner));
                                         pendingSuspendLambdaOwner = null;
                                     }
                                 } else if (targetOwner.startsWith("kotlinx/coroutines/")) {
@@ -499,6 +502,8 @@ public abstract class VerifyCallGraph extends DefaultTask {
                                 }
                             }
                         }
+                        if (methodNormalEdges != null) normalEdges.put(mk, methodNormalEdges);
+                        if (hasNoTenantOverride) noTenantBindOverrides.put(mk, methodNoTenantEdges);
                     }
                 }
             }
@@ -508,11 +513,8 @@ public abstract class VerifyCallGraph extends DefaultTask {
             MethodKey invokeSuspend = new MethodKey(call.suspendLambdaOwner, "invokeSuspend", "(Ljava/lang/Object;)Ljava/lang/Object;");
             if (allMethods.contains(invokeSuspend)) {
                 normalEdges.computeIfAbsent(call.caller, k -> new HashSet<>()).add(invokeSuspend);
-                ioEdges.computeIfAbsent(call.caller, k -> new HashSet<>()).add(invokeSuspend);
-                if (!call.earlyReturnIfReadOnly) {
-                    readTraversalEdges.computeIfAbsent(call.caller, k -> new HashSet<>()).add(invokeSuspend);
-                }
-                noTenantBindEdges.computeIfAbsent(call.caller, k -> new HashSet<>()).add(invokeSuspend);
+                Set<MethodKey> override = noTenantBindOverrides.get(call.caller);
+                if (override != null) override.add(invokeSuspend);
             }
         }
 
@@ -520,28 +522,42 @@ public abstract class VerifyCallGraph extends DefaultTask {
             for (MethodKey listener : matchingEventListeners(
                     published.eventType, eventListeners, supertypes, subtypes, prefixes, asyncMethods, transactionalEventListeners)) {
                 normalEdges.computeIfAbsent(published.caller, k -> new HashSet<>()).add(listener);
-                ioEdges.computeIfAbsent(published.caller, k -> new HashSet<>()).add(listener);
-                if (!published.earlyReturnIfReadOnly) {
-                    readTraversalEdges.computeIfAbsent(published.caller, k -> new HashSet<>()).add(listener);
-                }
-                noTenantBindEdges.computeIfAbsent(published.caller, k -> new HashSet<>()).add(listener);
+                Set<MethodKey> override = noTenantBindOverrides.get(published.caller);
+                if (override != null) override.add(listener);
             }
         }
 
         Map<String, Set<String>> transitiveSubtypesCache = new HashMap<>();
         Map<MethodKey, List<MethodKey>> overridesCache = new HashMap<>();
-        Map<MethodKey, Set<MethodKey>> expandedEdges = expand(normalEdges, subtypes, allMethods, asyncMethods, transitiveSubtypesCache, overridesCache);
-        Map<MethodKey, Set<MethodKey>> expandedIoEdges = expand(ioEdges, subtypes, allMethods, asyncMethods, transitiveSubtypesCache, overridesCache);
-        Map<MethodKey, Set<MethodKey>> expandedReadEdges = expand(readTraversalEdges, subtypes, allMethods, asyncMethods, transitiveSubtypesCache, overridesCache);
-        Map<MethodKey, Set<MethodKey>> expandedNoTenantEdges = expand(noTenantBindEdges, subtypes, allMethods, asyncMethods, transitiveSubtypesCache, overridesCache);
+
+        List<MethodKey> writeJoinerSinks = readLambdas.isEmpty() ? List.of() : matchingCallers(directReadTraversalDbCalls, WRITE_JOINERS);
+        List<MethodKey> isolationRaiserSinks = (readLambdas.isEmpty() && writeLambdas.isEmpty()) ? List.of() : matchingCallers(directDbCalls, ISOLATION_RAISERS);
+        List<MethodKey> isolatedSinks = (readLambdas.isEmpty() && writeLambdas.isEmpty()) ? List.of() : matchingCallers(directDbCalls, ISOLATED_CALLS);
+        List<MethodKey> explicitTenantSinks = tenantLambdas.isEmpty() ? List.of() : matchingCallers(directExplicitTenant, EXPLICIT_TENANT_LABELS);
+        List<MethodKey> ambientTenantSinks = entryPointMethods.isEmpty() ? List.of() : matchingCallers(directAmbientTenant, AMBIENT_TENANT_DB);
+        boolean checkIo = !ioTxLambdas.isEmpty() && !directExternalIo.isEmpty();
+        boolean anyGraphCheck = !writeJoinerSinks.isEmpty() || !isolationRaiserSinks.isEmpty()
+                || !isolatedSinks.isEmpty() || !explicitTenantSinks.isEmpty()
+                || !ambientTenantSinks.isEmpty() || checkIo;
+
+        Map<MethodKey, Set<MethodKey>> expandedEdges = anyGraphCheck
+                ? expand(normalEdges, subtypes, allMethods, asyncMethods, transitiveSubtypesCache, overridesCache) : Map.of();
+        Map<MethodKey, Set<MethodKey>> expandedIoOnlyEdges = (checkIo && !ioOnlyEdges.isEmpty())
+                ? expand(ioOnlyEdges, subtypes, allMethods, asyncMethods, transitiveSubtypesCache, overridesCache) : Map.of();
+        Map<MethodKey, Set<MethodKey>> expandedNoTenantOverrides = (!ambientTenantSinks.isEmpty() && !noTenantBindOverrides.isEmpty())
+                ? expand(noTenantBindOverrides, subtypes, allMethods, asyncMethods, transitiveSubtypesCache, overridesCache) : Map.of();
+        Map<MethodKey, List<MethodKey>> revExpandedEdges = anyGraphCheck ? reverseEdges(expandedEdges) : Map.of();
 
         List<String> violations = new ArrayList<>();
 
         // 1. READ->WRITE
-        if (hasAnyCall(directReadTraversalDbCalls, WRITE_JOINERS)) {
+        if (!writeJoinerSinks.isEmpty()) {
+            Set<MethodKey> canReach = reverseReachable(writeJoinerSinks, revExpandedEdges, Map.of(),
+                    (caller, target) -> !earlyReturnReadOnlyMethods.contains(caller));
             Map<String, String> readToWrite = new TreeMap<>();
             for (var entry : readLambdas.entrySet()) {
-                for (var hit : allReachableDbCalls(entry.getKey(), expandedReadEdges, directReadTraversalDbCalls, WRITE_JOINERS).entrySet()) {
+                if (!canReach.contains(entry.getKey())) continue;
+                for (var hit : allReachableDbCalls(entry.getKey(), expandedEdges, null, canReach, directReadTraversalDbCalls, WRITE_JOINERS).entrySet()) {
                     readToWrite.putIfAbsent(hit.getKey(), entry.getValue().getFirst() + " :: " + hit.getValue());
                 }
             }
@@ -549,13 +565,14 @@ public abstract class VerifyCallGraph extends DefaultTask {
         }
 
         // 2. ISOLATION-ELEVATION
-        if (hasAnyCall(directDbCalls, ISOLATION_RAISERS)) {
+        if (!isolationRaiserSinks.isEmpty()) {
+            Set<MethodKey> canReach = reverseReachable(isolationRaiserSinks, revExpandedEdges, Map.of(), null);
             Map<MethodKey, List<String>> rcLambdas = new LinkedHashMap<>();
-            readLambdas.forEach((k, v) -> { if (v.stream().anyMatch(s -> !s.contains("Repeatable"))) rcLambdas.put(k, v); });
-            writeLambdas.forEach((k, v) -> { if (v.stream().anyMatch(s -> !s.contains("Serializable"))) rcLambdas.putIfAbsent(k, v); });
+            readLambdas.forEach((k, v) -> { if (canReach.contains(k) && v.stream().anyMatch(s -> !s.contains("Repeatable"))) rcLambdas.put(k, v); });
+            writeLambdas.forEach((k, v) -> { if (canReach.contains(k) && v.stream().anyMatch(s -> !s.contains("Serializable"))) rcLambdas.putIfAbsent(k, v); });
             Map<String, String> isoElevations = new TreeMap<>();
             for (var entry : rcLambdas.entrySet()) {
-                for (var hit : allReachableDbCalls(entry.getKey(), expandedEdges, directDbCalls, ISOLATION_RAISERS).entrySet()) {
+                for (var hit : allReachableDbCalls(entry.getKey(), expandedEdges, null, canReach, directDbCalls, ISOLATION_RAISERS).entrySet()) {
                     isoElevations.putIfAbsent(hit.getKey(), entry.getValue().getFirst() + " :: " + hit.getValue());
                 }
             }
@@ -563,12 +580,14 @@ public abstract class VerifyCallGraph extends DefaultTask {
         }
 
         // 3. NESTED-ISOLATED
-        if (hasAnyCall(directDbCalls, ISOLATED_CALLS)) {
-            Map<MethodKey, List<String>> allTxLambdas = new LinkedHashMap<>(readLambdas);
-            allTxLambdas.putAll(writeLambdas);
+        if (!isolatedSinks.isEmpty()) {
+            Set<MethodKey> canReach = reverseReachable(isolatedSinks, revExpandedEdges, Map.of(), null);
+            Map<MethodKey, List<String>> allTxLambdas = new LinkedHashMap<>();
+            readLambdas.forEach((k, v) -> { if (canReach.contains(k)) allTxLambdas.put(k, v); });
+            writeLambdas.forEach((k, v) -> { if (canReach.contains(k)) allTxLambdas.put(k, v); });
             Map<String, String> nestedIsolated = new TreeMap<>();
             for (var entry : allTxLambdas.entrySet()) {
-                for (var hit : allReachableDbCalls(entry.getKey(), expandedEdges, directDbCalls, ISOLATED_CALLS).entrySet()) {
+                for (var hit : allReachableDbCalls(entry.getKey(), expandedEdges, null, canReach, directDbCalls, ISOLATED_CALLS).entrySet()) {
                     nestedIsolated.putIfAbsent(hit.getKey(), entry.getValue().getFirst() + " :: " + hit.getValue());
                 }
             }
@@ -579,10 +598,16 @@ public abstract class VerifyCallGraph extends DefaultTask {
         escapedScopes.forEach(s -> violations.add("ESCAPED-SCOPE: " + s));
 
         // 5. SCHEDULED-NO-TENANT
-        if (!directAmbientTenant.isEmpty()) {
+        if (!ambientTenantSinks.isEmpty()) {
+            Set<MethodKey> canReach = reverseReachable(ambientTenantSinks, revExpandedEdges, Map.of(),
+                    expandedNoTenantOverrides.isEmpty() ? null : (caller, target) -> {
+                        Set<MethodKey> allowed = expandedNoTenantOverrides.get(caller);
+                        return allowed == null || allowed.contains(target);
+                    });
             Map<String, String> scheduledNoTenant = new TreeMap<>();
             for (MethodKey entry : entryPointMethods) {
-                for (var hit : allReachableDbCalls(entry, expandedNoTenantEdges, directAmbientTenant, AMBIENT_TENANT_DB).entrySet()) {
+                if (!canReach.contains(entry)) continue;
+                for (var hit : allReachableDbCalls(entry, expandedEdges, expandedNoTenantOverrides, canReach, directAmbientTenant, AMBIENT_TENANT_DB).entrySet()) {
                     scheduledNoTenant.putIfAbsent(entry.shortName() + " -> " + hit.getKey(), hit.getValue());
                 }
             }
@@ -590,10 +615,12 @@ public abstract class VerifyCallGraph extends DefaultTask {
         }
 
         // 6. NESTED-EXPLICIT-TENANT
-        if (!directExplicitTenant.isEmpty()) {
+        if (!explicitTenantSinks.isEmpty()) {
+            Set<MethodKey> canReach = reverseReachable(explicitTenantSinks, revExpandedEdges, Map.of(), null);
             Map<String, String> nestedExplicitTenant = new TreeMap<>();
             for (var entry : tenantLambdas.entrySet()) {
-                for (var hit : allReachableDbCalls(entry.getKey(), expandedEdges, directExplicitTenant, EXPLICIT_TENANT_LABELS).entrySet()) {
+                if (!canReach.contains(entry.getKey())) continue;
+                for (var hit : allReachableDbCalls(entry.getKey(), expandedEdges, null, canReach, directExplicitTenant, EXPLICIT_TENANT_LABELS).entrySet()) {
                     nestedExplicitTenant.putIfAbsent(hit.getKey(), entry.getValue().getFirst() + " :: " + hit.getValue());
                 }
             }
@@ -604,10 +631,13 @@ public abstract class VerifyCallGraph extends DefaultTask {
         transactionalUses.forEach(s -> violations.add("SPRING-TRANSACTIONAL: " + s + " is annotated with @Transactional; use Vev Db instead"));
 
         // 8. EXTERNAL-IO-IN-TX
-        if (!directExternalIo.isEmpty()) {
+        if (checkIo) {
+            Map<MethodKey, List<MethodKey>> revIoOnly = expandedIoOnlyEdges.isEmpty() ? Map.of() : reverseEdges(expandedIoOnlyEdges);
+            Set<MethodKey> canReach = reverseReachable(directExternalIo.keySet(), revExpandedEdges, revIoOnly, null);
             Map<String, String> externalIoInTx = new TreeMap<>();
             for (var entry : ioTxLambdas.entrySet()) {
-                for (var hit : allReachableSinks(entry.getKey(), expandedIoEdges, directExternalIo).entrySet()) {
+                if (!canReach.contains(entry.getKey())) continue;
+                for (var hit : allReachableSinks(entry.getKey(), expandedEdges, expandedIoOnlyEdges, canReach, directExternalIo).entrySet()) {
                     externalIoInTx.putIfAbsent(entry.getValue().getFirst() + " -> " + hit.getKey(), hit.getValue());
                 }
             }
@@ -792,11 +822,57 @@ public abstract class VerifyCallGraph extends DefaultTask {
         return false;
     }
 
-    private static boolean hasAnyCall(Map<MethodKey, Set<String>> directCalls, Set<String> targets) {
-        for (Set<String> calls : directCalls.values()) {
-            if (!Collections.disjoint(calls, targets)) return true;
+    private static List<MethodKey> matchingCallers(Map<MethodKey, Set<String>> directCalls, Set<String> targets) {
+        List<MethodKey> sinks = new ArrayList<>();
+        for (var e : directCalls.entrySet()) {
+            if (!Collections.disjoint(e.getValue(), targets)) sinks.add(e.getKey());
         }
-        return false;
+        return sinks;
+    }
+
+    private static Map<MethodKey, List<MethodKey>> reverseEdges(Map<MethodKey, Set<MethodKey>> edges) {
+        Map<MethodKey, List<MethodKey>> rev = HashMap.newHashMap(edges.size());
+        for (var e : edges.entrySet()) {
+            MethodKey from = e.getKey();
+            for (MethodKey to : e.getValue()) {
+                rev.computeIfAbsent(to, k -> new ArrayList<>(2)).add(from);
+            }
+        }
+        return rev;
+    }
+
+    private static Set<MethodKey> reverseReachable(
+            java.util.Collection<MethodKey> sinks,
+            Map<MethodKey, List<MethodKey>> revEdges,
+            Map<MethodKey, List<MethodKey>> extraRevEdges,
+            java.util.function.BiPredicate<MethodKey, MethodKey> edgeFilter) {
+        Set<MethodKey> reachable = HashSet.newHashSet(sinks.size() * 2);
+        Deque<MethodKey> q = new ArrayDeque<>(sinks.size());
+        for (MethodKey sink : sinks) {
+            if (reachable.add(sink)) q.add(sink);
+        }
+        while (!q.isEmpty()) {
+            MethodKey cur = q.poll();
+            List<MethodKey> callers = revEdges.get(cur);
+            if (callers != null) {
+                for (MethodKey caller : callers) {
+                    if ((edgeFilter == null || edgeFilter.test(caller, cur)) && reachable.add(caller)) {
+                        q.add(caller);
+                    }
+                }
+            }
+            if (!extraRevEdges.isEmpty()) {
+                List<MethodKey> extraCallers = extraRevEdges.get(cur);
+                if (extraCallers != null) {
+                    for (MethodKey caller : extraCallers) {
+                        if ((edgeFilter == null || edgeFilter.test(caller, cur)) && reachable.add(caller)) {
+                            q.add(caller);
+                        }
+                    }
+                }
+            }
+        }
+        return reachable;
     }
 
     private static Set<String> transitiveSubtypes(
@@ -867,6 +943,8 @@ public abstract class VerifyCallGraph extends DefaultTask {
     private static Map<String, String> allReachableSinks(
             MethodKey start,
             Map<MethodKey, Set<MethodKey>> edges,
+            Map<MethodKey, Set<MethodKey>> extraEdges,
+            Set<MethodKey> canReachSink,
             Map<MethodKey, Set<String>> directSinks
     ) {
         Map<String, String> found = new LinkedHashMap<>();
@@ -884,9 +962,17 @@ public abstract class VerifyCallGraph extends DefaultTask {
                 found.putIfAbsent(cur.shortName() + " " + new TreeSet<>(sinks), String.join(" -> ", path));
             }
             for (MethodKey next : edges.getOrDefault(cur, Set.of())) {
-                if (!parent.containsKey(next)) {
+                if (canReachSink.contains(next) && !parent.containsKey(next)) {
                     parent.put(next, cur);
                     q.add(next);
+                }
+            }
+            if (!extraEdges.isEmpty()) {
+                for (MethodKey next : extraEdges.getOrDefault(cur, Set.of())) {
+                    if (canReachSink.contains(next) && !parent.containsKey(next)) {
+                        parent.put(next, cur);
+                        q.add(next);
+                    }
                 }
             }
         }
@@ -896,6 +982,8 @@ public abstract class VerifyCallGraph extends DefaultTask {
     private static Map<String, String> allReachableDbCalls(
             MethodKey start,
             Map<MethodKey, Set<MethodKey>> edges,
+            Map<MethodKey, Set<MethodKey>> edgeOverrides,
+            Set<MethodKey> canReachSink,
             Map<MethodKey, Set<String>> directDbCalls,
             Set<String> forbidden
     ) {
@@ -915,8 +1003,10 @@ public abstract class VerifyCallGraph extends DefaultTask {
                 Collections.reverse(path);
                 found.putIfAbsent(cur.shortName() + " -> Db." + inter, String.join(" -> ", path));
             }
-            for (MethodKey next : edges.getOrDefault(cur, Set.of())) {
-                if (!parent.containsKey(next)) {
+            Set<MethodKey> nextTargets = (edgeOverrides != null && edgeOverrides.containsKey(cur))
+                    ? edgeOverrides.get(cur) : edges.getOrDefault(cur, Set.of());
+            for (MethodKey next : nextTargets) {
+                if (canReachSink.contains(next) && !parent.containsKey(next)) {
                     parent.put(next, cur);
                     q.add(next);
                 }
