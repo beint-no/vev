@@ -36,7 +36,7 @@ In the application module:
 ```kotlin
 plugins {
     kotlin("jvm") version "2.5.0"
-    id("no.beint.vev") version "6.0.1"
+    id("no.beint.vev") version "6.0.2"
 }
 kotlin {
     jvmToolchain(27)
