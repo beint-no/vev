@@ -65,6 +65,8 @@ public final class Db {
     private final UnaryOperator<Runnable> callbackDecorator;
     private final Function<SQLException, RuntimeException> exceptionTranslator;
     private final AtomicBoolean verified;
+    private final String defaultReadOnlySetupSql;
+    private final String defaultReadWriteSetupSql;
 
     public Db(DataSource source) {
         this(builder(source));
@@ -93,6 +95,8 @@ public final class Db {
         this.callbackDecorator = builder.callbackDecorator;
         this.exceptionTranslator = builder.exceptionTranslator;
         this.verified = new AtomicBoolean();
+        this.defaultReadOnlySetupSql = transactionSetupSql(true, this.isolation, this.queryTimeoutMillis, false, this.lockTimeoutMillis, false);
+        this.defaultReadWriteSetupSql = transactionSetupSql(false, this.isolation, this.queryTimeoutMillis, false, this.lockTimeoutMillis, false);
     }
 
     private Db(Db parent, long queryTimeoutMillis, boolean hasTimeoutOverride,
@@ -110,6 +114,8 @@ public final class Db {
         this.callbackDecorator = parent.callbackDecorator;
         this.exceptionTranslator = parent.exceptionTranslator;
         this.verified = parent.verified;
+        this.defaultReadOnlySetupSql = null;
+        this.defaultReadWriteSetupSql = null;
     }
 
     public static Builder builder(DataSource source) {
@@ -700,13 +706,16 @@ public final class Db {
             }
             if (connection.getAutoCommit()) connection.setAutoCommit(false);
             started = true;
-            String setupSql = transactionSetupSql(
-                    readOnly && !connection.isReadOnly(),
-                    effectiveIsolation,
-                    queryTimeoutMillis,
-                    hasTimeoutOverride,
-                    lockTimeoutMillis,
-                    hasLockTimeoutOverride);
+            boolean setReadOnly = readOnly && !connection.isReadOnly();
+            String setupSql = (effectiveIsolation == this.isolation && !hasTimeoutOverride && !hasLockTimeoutOverride)
+                    ? (setReadOnly ? defaultReadOnlySetupSql : defaultReadWriteSetupSql)
+                    : transactionSetupSql(
+                            setReadOnly,
+                            effectiveIsolation,
+                            queryTimeoutMillis,
+                            hasTimeoutOverride,
+                            lockTimeoutMillis,
+                            hasLockTimeoutOverride);
             if (setupSql != null) {
                 // Transaction-scoped SET TRANSACTION / SET LOCAL avoid mutating pooled session state.
                 try (Statement statement = connection.createStatement()) {
@@ -777,7 +786,12 @@ public final class Db {
             case Connection.TRANSACTION_SERIALIZABLE -> "ISOLATION LEVEL SERIALIZABLE";
             default -> null;
         };
-        StringBuilder sql = new StringBuilder();
+        boolean setTimeout = timeoutMillis > 0 || hasTimeoutOverride;
+        boolean setLock = lockTimeoutMillis > 0 || hasLockTimeoutOverride;
+        if (isolationClause == null && !setTimeout && !setLock) {
+            return setReadOnly ? "SET TRANSACTION READ ONLY" : null;
+        }
+        StringBuilder sql = new StringBuilder(96);
         if (isolationClause != null && setReadOnly) {
             sql.append("SET TRANSACTION ").append(isolationClause).append(", READ ONLY");
         } else if (isolationClause != null) {
@@ -785,20 +799,21 @@ public final class Db {
         } else if (setReadOnly) {
             sql.append("SET TRANSACTION READ ONLY");
         }
-        if (timeoutMillis > 0 || hasTimeoutOverride) {
+        if (setTimeout) {
             if (!sql.isEmpty()) sql.append("; ");
             sql.append("SET LOCAL statement_timeout = ").append(timeoutMillis);
         }
-        if (lockTimeoutMillis > 0 || hasLockTimeoutOverride) {
+        if (setLock) {
             if (!sql.isEmpty()) sql.append("; ");
             sql.append("SET LOCAL lock_timeout = ").append(lockTimeoutMillis);
         }
-        return sql.isEmpty() ? null : sql.toString();
+        return sql.toString();
     }
 
     private static void setLocalTimeouts(Connection connection, boolean setStatement, long statementMillis,
                                          boolean setLock, long lockMillis) throws SQLException {
-        StringBuilder sql = new StringBuilder();
+        if (!setStatement && !setLock) return;
+        StringBuilder sql = new StringBuilder(setStatement && setLock ? 72 : 40);
         if (setStatement) {
             sql.append("SET LOCAL statement_timeout = ").append(statementMillis);
         }
@@ -806,7 +821,6 @@ public final class Db {
             if (!sql.isEmpty()) sql.append("; ");
             sql.append("SET LOCAL lock_timeout = ").append(lockMillis);
         }
-        if (sql.isEmpty()) return;
         try (Statement statement = connection.createStatement()) {
             statement.execute(sql.toString());
         }

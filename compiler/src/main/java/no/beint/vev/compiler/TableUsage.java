@@ -157,22 +157,46 @@ public final class TableUsage {
         return tables;
     }
 
-    static Set<FunctionRef> referencedFunctions(String sql, Set<FunctionRef> catalogFunctions) {
-        if (catalogFunctions.isEmpty()) return Set.of();
-        Map<String, List<FunctionRef>> byName = new HashMap<>();
-        for (FunctionRef ref : catalogFunctions) {
-            byName.computeIfAbsent(ref.name(), ignored -> new ArrayList<>()).add(ref);
-        }
-        return matchFunctionCalls(lexSql(sql), catalogFunctions, byName, null);
-    }
+    /** Pre-indexed matcher reused across every compiled query in a module so catalog indexes and SQL lexing are not repeated. */
+    static final class SqlReferenceMatcher {
+        private final Set<FunctionRef> catalogFunctions;
+        private final Map<String, List<FunctionRef>> functionsByName;
+        private final Set<Relation> emptyPartitioned;
+        private final Map<String, List<Relation>> relationsByName;
 
-    static Set<Relation> referencedRelationsInSql(String sql, Set<Relation> candidates) {
-        if (candidates.isEmpty()) return Set.of();
-        Map<String, List<Relation>> byName = new HashMap<>();
-        for (Relation rel : candidates) {
-            byName.computeIfAbsent(rel.name(), ignored -> new ArrayList<>()).add(rel);
+        SqlReferenceMatcher(Set<FunctionRef> catalogFunctions, Set<Relation> emptyPartitioned) {
+            this.catalogFunctions = catalogFunctions.isEmpty() ? Set.of() : new HashSet<>(catalogFunctions);
+            this.functionsByName = catalogFunctions.isEmpty() ? Map.of() : indexFunctions(catalogFunctions);
+            this.emptyPartitioned = emptyPartitioned.isEmpty() ? Set.of() : new HashSet<>(emptyPartitioned);
+            this.relationsByName = emptyPartitioned.isEmpty() ? Map.of() : indexRelations(emptyPartitioned);
         }
-        return matchRelationReferences(lexSql(sql), candidates, byName, null);
+
+        void collect(String sql, Set<FunctionRef> outFunctions, Set<Relation> outRelations) {
+            if (catalogFunctions.isEmpty() && emptyPartitioned.isEmpty()) return;
+            List<SqlToken> tokens = lexSql(sql);
+            if (!catalogFunctions.isEmpty()) {
+                outFunctions.addAll(matchFunctionCalls(tokens, catalogFunctions, functionsByName, null));
+            }
+            if (!emptyPartitioned.isEmpty()) {
+                outRelations.addAll(matchRelationReferences(tokens, emptyPartitioned, relationsByName, null));
+            }
+        }
+
+        private static Map<String, List<FunctionRef>> indexFunctions(Set<FunctionRef> functions) {
+            Map<String, List<FunctionRef>> byName = HashMap.newHashMap(functions.size());
+            for (FunctionRef ref : functions) {
+                byName.computeIfAbsent(ref.name(), ignored -> new ArrayList<>(1)).add(ref);
+            }
+            return byName;
+        }
+
+        private static Map<String, List<Relation>> indexRelations(Set<Relation> relations) {
+            Map<String, List<Relation>> byName = HashMap.newHashMap(relations.size());
+            for (Relation rel : relations) {
+                byName.computeIfAbsent(rel.name(), ignored -> new ArrayList<>(1)).add(rel);
+            }
+            return byName;
+        }
     }
 
     public static Result verify(

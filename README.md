@@ -146,7 +146,7 @@ explicitly; internal CTEs and subqueries may use wildcards. Result names in snak
 Nullability is conservative for expressions, joins, CTEs and aggregates; `notnull`
 is a checked assertion rather than an inference. Unsupported types and result rows
 exceeding Kotlin’s JVM parameter limit fail generation with a query-local diagnostic.
-The same check covers captured query arguments; use PostgreSQL arrays instead of hundreds
+The same check covers generated query method parameters; use PostgreSQL arrays instead of hundreds
 of separate binds.
 
 Optional filters stay one static query: `WHERE (:status::text IS NULL OR status = :status)`, with sorting by

@@ -10,7 +10,6 @@ import java.lang.reflect.AccessFlag;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -54,13 +53,15 @@ public abstract class VerifyQueryUsage extends DefaultTask {
 
     @TaskAction public void verify() throws IOException {
         String facade = getPackageName().get().replace('.', '/') + "/" + getClassName().get();
+        String facadeInnerPrefix = facade + "$";
+        ClassFile classFile = ClassFile.of();
         Set<String> declared = new TreeSet<>();
         Set<String> called = new TreeSet<>();
         for (Path root : getClasses().getFiles().stream().map(java.io.File::toPath).filter(Files::isDirectory).toList()) {
             for (Path file : classFiles(root)) {
                 String name = root.relativize(file).toString().replace('\\', '/');
                 name = name.substring(0, name.length() - ".class".length());
-                var model = ClassFile.of().parse(Files.readAllBytes(file));
+                var model = classFile.parse(Files.readAllBytes(file));
                 if (name.equals(facade)) {
                     for (var method : model.methods()) {
                         String methodName = method.methodName().stringValue();
@@ -69,7 +70,7 @@ public abstract class VerifyQueryUsage extends DefaultTask {
                             declared.add(methodName);
                         }
                     }
-                } else if (!name.startsWith(facade + "$")) {
+                } else if (!name.startsWith(facadeInnerPrefix)) {
                     for (var entry : model.constantPool()) {
                         if ((entry instanceof MethodRefEntry || entry instanceof InterfaceMethodRefEntry)
                                 && ((MemberRefEntry) entry).owner().asInternalName().equals(facade)) {
@@ -111,7 +112,7 @@ public abstract class VerifyQueryUsage extends DefaultTask {
 
     private static List<Path> classFiles(Path root) {
         try (var paths = Files.walk(root)) {
-            return new ArrayList<>(paths.filter(path -> path.toString().endsWith(".class")).sorted().toList());
+            return paths.filter(path -> path.toString().endsWith(".class")).sorted().toList();
         } catch (IOException failure) {
             throw new UncheckedIOException(failure);
         }

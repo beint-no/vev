@@ -35,15 +35,17 @@ public final class Bindings implements AutoCloseable {
             adapted = converted;
         }
         Array array = connection.createArrayOf(elementType, adapted);
-        if (arrays == null) arrays = new ArrayList<>();
+        if (arrays == null) arrays = new ArrayList<>(2);
         arrays.add(array);
         statement.setArray(position, array);
     }
 
     @Override public void close() throws SQLException {
-        if (arrays == null) return;
+        List<Array> toFree = arrays;
+        if (toFree == null) return;
+        arrays = null;
         SQLException failure = null;
-        for (Array array : arrays) {
+        for (Array array : toFree) {
             try { array.free(); }
             catch (SQLException exception) {
                 if (failure == null) failure = exception; else failure.addSuppressed(exception);

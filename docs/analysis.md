@@ -35,9 +35,10 @@ Kotlin source generation preserves data classes, named arguments, nullable types
 classes and compiler-maintained metadata. The compiler checks the JVM parameter-slot
 limit before emitting a row: nullable/reference columns use one slot, required Long/Double
 columns use two, and Kotlin’s generated copy method also needs masks and receiver slots.
-The generated binding lambda also captures query arguments and the tenant value. The
-compiler budgets the method-handle receiver and binding argument so oversized inputs fail
-before Kotlin emits classes that cannot load. Arrays keep list filters within one bind.
+The generated query method takes the `object` receiver, the capability scope `tx`, an
+optional stream consumer, and the query arguments. The compiler budgets those JVM
+parameter slots so oversized parameter lists fail before Kotlin emits classes that cannot
+load. Arrays keep list filters within one bind.
 Use narrow report projections rather than flattening an entire entity graph into one row.
 Static JVM methods also support Java callers.
 A direct-bytecode backend could remove generated-source compilation, but would have to

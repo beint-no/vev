@@ -1,5 +1,6 @@
 package no.beint.vev.compiler;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -45,31 +46,36 @@ final class KotlinWriter {
         if (hasArrayParam) {
             out.append("                no.beint.vev.Bindings(tx.connection(), _vevStmt).use { _vevBindings ->\n");
         }
-        for (int i = 0; i < source.parameters().size(); i++) {
-            String name = source.parameters().get(i);
-            var parameter = query.parameters().stream().filter(p -> p.name().equals(name)).findFirst().orElseThrow();
-            String value = name.equals(source.tenant()) ? "_vevTenantId" : id(name);
-            if (parameter.domain() != null) value += parameter.nullable() ? "?.value" : ".value";
-            if (parameter.enumType() != null) value += parameter.nullable() ? "?.name" : ".name";
-            if (parameter.type().postgres().equals("timestamptz")) {
-                value += parameter.nullable() ? "?.atOffset(java.time.ZoneOffset.UTC)" : ".atOffset(java.time.ZoneOffset.UTC)";
-            }
-            if (parameter.type().element() != null) {
-                out.append(indent).append("_vevBindings.array(").append(i + 1).append(", ")
-                        .append(quote(parameter.type().element().postgres())).append(", ")
-                        .append(value).append(parameter.nullable() ? "?.toTypedArray()" : ".toTypedArray()").append(")\n");
-            } else if (!parameter.nullable() && primitive(parameter.type())) {
-                out.append(indent).append("_vevStmt.set").append(parameter.type().kotlin())
-                        .append("(").append(i + 1).append(", ").append(value).append(")\n");
-            } else if (!parameter.nullable() && parameter.type().jdbc() == java.sql.Types.VARCHAR) {
-                out.append(indent).append("_vevStmt.setString(").append(i + 1).append(", ").append(value).append(")\n");
-            } else if (!parameter.nullable() && parameter.type().postgres().equals("numeric")) {
-                out.append(indent).append("_vevStmt.setBigDecimal(").append(i + 1).append(", ").append(value).append(")\n");
-            } else if (!parameter.nullable() && parameter.type().postgres().equals("bytea")) {
-                out.append(indent).append("_vevStmt.setBytes(").append(i + 1).append(", ").append(value).append(")\n");
-            } else {
-                out.append(indent).append("_vevStmt.setObject(").append(i + 1).append(", ")
-                        .append(value).append(", ").append(parameter.type().jdbc()).append(")\n");
+        if (!source.parameters().isEmpty()) {
+            Map<String, QueryCompiler.Value> parametersByName = HashMap.newHashMap(query.parameters().size());
+            for (var p : query.parameters()) parametersByName.put(p.name(), p);
+            for (int i = 0; i < source.parameters().size(); i++) {
+                String name = source.parameters().get(i);
+                var parameter = parametersByName.get(name);
+                if (parameter == null) throw new IllegalStateException("Missing parameter metadata: " + name);
+                String value = name.equals(source.tenant()) ? "_vevTenantId" : id(name);
+                if (parameter.domain() != null) value += parameter.nullable() ? "?.value" : ".value";
+                if (parameter.enumType() != null) value += parameter.nullable() ? "?.name" : ".name";
+                if (parameter.type().postgres().equals("timestamptz")) {
+                    value += parameter.nullable() ? "?.atOffset(java.time.ZoneOffset.UTC)" : ".atOffset(java.time.ZoneOffset.UTC)";
+                }
+                if (parameter.type().element() != null) {
+                    out.append(indent).append("_vevBindings.array(").append(i + 1).append(", ")
+                            .append(quote(parameter.type().element().postgres())).append(", ")
+                            .append(value).append(parameter.nullable() ? "?.toTypedArray()" : ".toTypedArray()").append(")\n");
+                } else if (!parameter.nullable() && primitive(parameter.type())) {
+                    out.append(indent).append("_vevStmt.set").append(parameter.type().kotlin())
+                            .append("(").append(i + 1).append(", ").append(value).append(")\n");
+                } else if (!parameter.nullable() && parameter.type().jdbc() == java.sql.Types.VARCHAR) {
+                    out.append(indent).append("_vevStmt.setString(").append(i + 1).append(", ").append(value).append(")\n");
+                } else if (!parameter.nullable() && parameter.type().postgres().equals("numeric")) {
+                    out.append(indent).append("_vevStmt.setBigDecimal(").append(i + 1).append(", ").append(value).append(")\n");
+                } else if (!parameter.nullable() && parameter.type().postgres().equals("bytea")) {
+                    out.append(indent).append("_vevStmt.setBytes(").append(i + 1).append(", ").append(value).append(")\n");
+                } else {
+                    out.append(indent).append("_vevStmt.setObject(").append(i + 1).append(", ")
+                            .append(value).append(", ").append(parameter.type().jdbc()).append(")\n");
+                }
             }
         }
         switch (source.cardinality()) {
@@ -255,11 +261,31 @@ final class KotlinWriter {
 
     static String rowName(String method) { String name = camel(method); return name.substring(0, 1).toUpperCase(Locale.ROOT) + name.substring(1) + "Row"; }
     static String camel(String name) {
-        StringBuilder result = new StringBuilder();
+        StringBuilder result = new StringBuilder(name.length());
         boolean upper = false;
-        for (char c : name.toCharArray()) { if (c == '_') upper = true; else { result.append(upper ? Character.toUpperCase(c) : c); upper = false; } }
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c == '_') upper = true;
+            else { result.append(upper ? Character.toUpperCase(c) : c); upper = false; }
+        }
         return result.toString();
     }
     private static String id(String name) { return "`" + name + "`"; }
-    private static String quote(String text) { return "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + "\""; }
+    private static String quote(String text) {
+        StringBuilder out = new StringBuilder(text.length() + 16);
+        out.append('"');
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            switch (c) {
+                case '\\' -> out.append("\\\\");
+                case '"' -> out.append("\\\"");
+                case '$' -> out.append("\\$");
+                case '\n' -> out.append("\\n");
+                case '\r' -> out.append("\\r");
+                case '\t' -> out.append("\\t");
+                default -> out.append(c);
+            }
+        }
+        return out.append('"').toString();
+    }
 }

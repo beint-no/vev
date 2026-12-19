@@ -188,4 +188,24 @@ class TenantScanTest {
         var e = new TenantScans.Scan("public.e", "e", List.of("e.tenant_id = $3"));
         assertEquals(List.of(d, e), TenantScans.unrestricted(List.of(c, b, a, d, e), Set.of("$1", "$2")));
     }
+
+    @Test void scanPlanJsonClassifiesRelationsAndModifyNodes() {
+        var selectOnly = TenantScans.scanPlanJson(
+                "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Schema\":\"public\",\"Relation Name\":\"postings\"}}]");
+        assertFalse(selectOnly.hasWriteOrLock());
+        assertTrue(selectOnly.hasNonModifyRelation());
+        assertFalse(selectOnly.hasModifyTable());
+        assertEquals(Set.of(new TableUsage.Relation("public", "postings")), selectOnly.relations());
+
+        var insertValues = TenantScans.scanPlanJson(
+                "[{\"Plan\":{\"Node Type\":\"ModifyTable\",\"Operation\":\"Insert\",\"Schema\":\"public\",\"Relation Name\":\"departments\",\"Plans\":[{\"Node Type\":\"Result\"}]}}]");
+        assertTrue(insertValues.hasWriteOrLock());
+        assertFalse(insertValues.hasNonModifyRelation());
+        assertTrue(insertValues.hasModifyTable());
+
+        var resultOnly = TenantScans.scanPlanJson("[{\"Plan\":{\"Node Type\":\"Result\"}}]");
+        assertFalse(resultOnly.hasWriteOrLock());
+        assertFalse(resultOnly.hasNonModifyRelation());
+        assertFalse(resultOnly.hasModifyTable());
+    }
 }

@@ -322,10 +322,6 @@ public final class Session {
         return (int) Math.min(seconds, Integer.MAX_VALUE);
     }
 
-    static int timeoutSeconds(Duration timeout) {
-        return millisToSeconds(timeoutMillis(timeout));
-    }
-
     static void requirePostgres(Connection connection) throws SQLException {
         var metadata = connection.getMetaData();
         if (!metadata.getDatabaseProductName().equals("PostgreSQL") || metadata.getDatabaseMajorVersion() != 19) {

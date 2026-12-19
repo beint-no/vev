@@ -76,11 +76,13 @@ class SqlSourceTest {
         assertTrue(parse("SELECT id FROM t WHERE created_at BETWEEN :start AND :end").customPlan());
         assertTrue(parse("SELECT id FROM t WHERE (:code::text = '' OR code = :code::text)").customPlan());
         assertTrue(parse("SELECT id FROM t WHERE (:kind <> 'all' AND kind = :kind)").customPlan());
+        assertTrue(parse("SELECT id FROM t WHERE (:kind::text != 'all' AND kind = :kind)").customPlan());
         assertTrue(parse("SELECT id FROM t WHERE (NOT :restrict::boolean OR id = 1)").customPlan());
         assertTrue(parse("SELECT t.id FROM t LEFT JOIN u ON :includeU::bool AND u.id = t.id").customPlan());
         assertTrue(parse("SELECT CASE WHEN :suppliers THEN 1 ELSE 2 END AS v FROM t").customPlan());
 
         // Simple OLTP lookups and DML remain on fast server-prepared generic plans.
+        assertFalse(parse("SELECT id FROM t WHERE (:kind::text !~ :pattern)").customPlan());
         assertFalse(parse("-- vev.nullable: note\nUPDATE t SET note = :note WHERE id = :id").customPlan());
         assertFalse(parse("SELECT id FROM t WHERE id = :id").customPlan());
         assertFalse(parse("INSERT INTO t (id, name) VALUES (:id, :name) RETURNING id").customPlan());

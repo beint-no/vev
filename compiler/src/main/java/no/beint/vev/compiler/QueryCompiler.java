@@ -16,6 +16,8 @@ import java.util.Set;
 
 /** PostgreSQL Parse/Describe validates SQL without executing application queries. */
 public final class QueryCompiler {
+    private static final java.util.regex.Pattern GENERATED_FILE = java.util.regex.Pattern.compile("[A-Za-z][A-Za-z0-9_]*\\.kt");
+
     private QueryCompiler() {}
     record Value(String name, PgType type, boolean nullable, String domain, String enumType) {
         String kotlin() {
@@ -56,19 +58,16 @@ public final class QueryCompiler {
                         throw SqlSource.error(path, "Duplicate SQL query: matches " + existing + "; reuse the existing query instead");
                     }
                     Query query = describe(connection, source);
-                    Map<String, PgType> queryDomains = new java.util.TreeMap<>();
-                    for (Value value : java.util.stream.Stream.concat(query.parameters.stream(), query.columns.stream()).toList()) {
-                        if (value.domain != null) {
-                            if (value.type.element() != null || value.type.kotlin().equals("ByteArray")) {
-                                throw SqlSource.error(path, "Domain wrappers require a scalar value type");
-                            }
-                            PgType previous = domains.containsKey(value.domain) ? domains.get(value.domain) : queryDomains.putIfAbsent(value.domain, value.type);
-                            if (previous != null && !previous.kotlin().equals(value.type.kotlin())) {
-                                throw SqlSource.error(path, "Domain " + value.domain + " has conflicting underlying types");
-                            }
+                    if (!source.domains().isEmpty()) {
+                        Map<String, PgType> queryDomains = new java.util.TreeMap<>();
+                        for (Value value : query.parameters) {
+                            checkDomain(path, value, domains, queryDomains);
                         }
+                        for (Value value : query.columns) {
+                            checkDomain(path, value, domains, queryDomains);
+                        }
+                        queryDomains.forEach(domains::putIfAbsent);
                     }
-                    queryDomains.forEach(domains::putIfAbsent);
                     compiled.add(query);
                     if (savepoint != null) connection.releaseSavepoint(savepoint);
                 } catch (SQLException | IllegalArgumentException failure) {
@@ -107,7 +106,7 @@ public final class QueryCompiler {
         Path owner = output.resolve(".vev-output");
         if (Files.exists(owner)) {
             for (String previous : Files.readAllLines(owner)) {
-                if (!previous.matches("[A-Za-z][A-Za-z0-9_]*\\.kt")) throw new IOException("Invalid Vev output ownership marker");
+                if (!GENERATED_FILE.matcher(previous).matches()) throw new IOException("Invalid Vev output ownership marker");
                 if (!generated.containsKey(previous)) Files.deleteIfExists(output.resolve(previous));
             }
         }
@@ -125,12 +124,10 @@ public final class QueryCompiler {
             Set<TableUsage.FunctionRef> usedFunctions = new java.util.TreeSet<>();
             Set<TableUsage.FunctionRef> catalogFunctions = TableUsage.userFunctions(connection);
             Set<TableUsage.Relation> emptyPartitioned = TableUsage.emptyPartitionedTables(connection);
+            var sqlMatcher = new TableUsage.SqlReferenceMatcher(catalogFunctions, emptyPartitioned);
             for (Query query : compiled) {
                 usedRelations.addAll(query.relations);
-                usedFunctions.addAll(TableUsage.referencedFunctions(query.source.sql(), catalogFunctions));
-                if (!emptyPartitioned.isEmpty()) {
-                    usedRelations.addAll(TableUsage.referencedRelationsInSql(query.source.sql(), emptyPartitioned));
-                }
+                sqlMatcher.collect(query.source.sql(), usedFunctions, usedRelations);
             }
             TableUsage.writeManifest(relationsManifest, usedRelations, usedFunctions);
         }
@@ -164,6 +161,7 @@ public final class QueryCompiler {
             }
             List<Value> columns = new ArrayList<>();
             HashSet<String> labels = new HashSet<>();
+            HashSet<String> columnNames = new HashSet<>();
             List<String> redundantNotNull = new ArrayList<>();
             if (result != null) {
                 int columnCount = result.getColumnCount();
@@ -176,6 +174,7 @@ public final class QueryCompiler {
                     }
                     String name = SqlSource.identifier(source.path(), label);
                     if (!labels.add(KotlinWriter.camel(name))) throw SqlSource.error(source.path(), "Duplicate result property: " + name + "; give columns distinct aliases");
+                    columnNames.add(name);
                     PgType type = PgType.of(source.path(), result.getColumnTypeName(i));
                     boolean guaranteedNonNull = required.get(i - 1)
                             || (direct && result.isNullable(i) == ResultSetMetaData.columnNoNulls);
@@ -187,13 +186,13 @@ public final class QueryCompiler {
                 }
             }
             for (String name : source.domains().keySet()) {
-                if (!parameters.containsKey(name) && columns.stream().noneMatch(c -> c.name.equals(name))) throw SqlSource.error(source.path(), "type names an unknown parameter or result column: " + name);
+                if (!parameters.containsKey(name) && !columnNames.contains(name)) throw SqlSource.error(source.path(), "type names an unknown parameter or result column: " + name);
             }
             for (String name : source.enums().keySet()) {
-                if (!parameters.containsKey(name) && columns.stream().noneMatch(c -> c.name.equals(name))) throw SqlSource.error(source.path(), "enum names an unknown parameter or result column: " + name);
+                if (!parameters.containsKey(name) && !columnNames.contains(name)) throw SqlSource.error(source.path(), "enum names an unknown parameter or result column: " + name);
             }
             for (String name : source.notNull()) {
-                if (columns.stream().noneMatch(c -> c.name.equals(name))) throw SqlSource.error(source.path(), "notnull names an unknown result column: " + name);
+                if (!columnNames.contains(name)) throw SqlSource.error(source.path(), "notnull names an unknown result column: " + name);
             }
             if (!redundantNotNull.isEmpty()) {
                 throw SqlSource.error(source.path(), "Redundant -- vev.notnull for column(s) already guaranteed non-null: "
@@ -223,6 +222,17 @@ public final class QueryCompiler {
         }
     }
 
+    private static void checkDomain(Path path, Value value, Map<String, PgType> domains, Map<String, PgType> queryDomains) {
+        if (value.domain == null) return;
+        if (value.type.element() != null || value.type.kotlin().equals("ByteArray")) {
+            throw SqlSource.error(path, "Domain wrappers require a scalar value type");
+        }
+        PgType previous = domains.containsKey(value.domain) ? domains.get(value.domain) : queryDomains.putIfAbsent(value.domain, value.type);
+        if (previous != null && !previous.kotlin().equals(value.type.kotlin())) {
+            throw SqlSource.error(path, "Domain " + value.domain + " has conflicting underlying types");
+        }
+    }
+
     private static RuntimeException rethrow(Exception failure) throws SQLException {
         if (failure instanceof SQLException sql) throw sql;
         return (RuntimeException) failure;
@@ -231,13 +241,18 @@ public final class QueryCompiler {
     /** text and varchar bind identically as JDBC strings, so a parameter may occur as either. */
     private static boolean sameBinding(PgType previous, PgType type) {
         if (previous.equals(type)) return true;
-        var strings = Set.of("text", "varchar");
         return previous.element() == null && type.element() == null
-                && strings.contains(previous.postgres()) && strings.contains(type.postgres());
+                && isTextOrVarchar(previous.postgres()) && isTextOrVarchar(type.postgres());
+    }
+
+    private static boolean isTextOrVarchar(String pgType) {
+        return pgType.equals("text") || pgType.equals("varchar");
     }
 
     private static int jvmSlots(Value value) {
-        return !value.nullable && Set.of("Long", "Double").contains(value.type.kotlin()) ? 2 : 1;
+        if (value.nullable) return 1;
+        String kotlin = value.type.kotlin();
+        return (kotlin.equals("Long") || kotlin.equals("Double")) ? 2 : 1;
     }
 
     /** A Kotlin enum constant travels as text, so only textual PostgreSQL types can carry one. */

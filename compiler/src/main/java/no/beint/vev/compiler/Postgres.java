@@ -5,11 +5,13 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.regex.Pattern;
 import no.beint.vev.cluster.Cluster;
 
 /** Connects to a disposable Vev cluster and prepares the schema the compiler describes against. */
 public final class Postgres implements AutoCloseable {
     private static final java.sql.Driver DRIVER = new org.postgresql.Driver();
+    private static final Pattern DATABASE_NAME = Pattern.compile("[a-z][a-z0-9_]{0,62}");
     private final Cluster cluster;
 
     /** Owns a fresh cluster for an isolated single-module run. */
@@ -46,7 +48,7 @@ public final class Postgres implements AutoCloseable {
     }
 
     private static void identifier(String database) {
-        if (!database.matches("[a-z][a-z0-9_]{0,62}")) throw new IllegalArgumentException("Invalid Vev database name: " + database);
+        if (!DATABASE_NAME.matcher(database).matches()) throw new IllegalArgumentException("Invalid Vev database name: " + database);
     }
 
     public void migrate(Path migrations) { migrate(url(), user(), password(), migrations, null); }

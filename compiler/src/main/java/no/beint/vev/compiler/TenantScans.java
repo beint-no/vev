@@ -71,7 +71,8 @@ final class TenantScans {
      * and collects every relation referenced in PostgreSQL's plan.
      */
     static Analysis analyze(Connection connection, SqlSource source) throws SQLException {
-        boolean writes = Set.of("exec", "void").contains(source.cardinality())
+        boolean writes = source.cardinality().equals("exec")
+                || source.cardinality().equals("void")
                 || source.forceWrite()
                 || source.hasMutatingOrLockingSyntax();
         String plan;
@@ -89,13 +90,18 @@ final class TenantScans {
         if (!writes && planScan.hasWriteOrLock) writes = true;
         if (source.tenant() == null) return new Analysis(writes, Set.copyOf(relations));
         List<Scan> scans = new ArrayList<>();
-        try (var statement = connection.prepareStatement(SCANS)) {
-            statement.setString(1, plan);
-            try (var result = statement.executeQuery()) {
-                while (result.next()) {
-                    List<String> conjuncts = new ArrayList<>();
-                    for (int i = 3; i <= 5; i++) if (result.getString(i) != null) conjuncts(result.getString(i), conjuncts);
-                    scans.add(new Scan(result.getString(1), result.getString(2), conjuncts));
+        if (planScan.hasNonModifyRelation) {
+            try (var statement = connection.prepareStatement(SCANS)) {
+                statement.setString(1, plan);
+                try (var result = statement.executeQuery()) {
+                    while (result.next()) {
+                        List<String> conjuncts = new ArrayList<>();
+                        for (int i = 3; i <= 5; i++) {
+                            String expr = result.getString(i);
+                            if (expr != null) conjuncts(expr, conjuncts);
+                        }
+                        scans.add(new Scan(result.getString(1), result.getString(2), conjuncts));
+                    }
                 }
             }
         }
@@ -112,43 +118,45 @@ final class TenantScans {
                     + " on each scan; join on tenant keys, compare with :tenantId directly where a materialized CTE,"
                     + " LATERAL or subquery boundary hides it, or declare -- vev.scope: global for cross-tenant SQL");
         }
-        try (var statement = connection.prepareStatement(MODIFIES)) {
-            statement.setString(1, plan);
-            try (var result = statement.executeQuery()) {
-                while (result.next()) {
-                    String relation = result.getString(1);
-                    String alias = result.getString(2);
-                    String operation = result.getString(3);
-                    String conflictResolution = result.getString(4);
-                    String conflictFilter = result.getString(5);
-                    String arbiters = result.getString(6);
-                    String insertedExpr = result.getString(7);
-                    Boolean arbitersIncludeTenant = result.getObject(8, Boolean.class);
-                    if ("Insert".equals(operation)) {
-                        if (insertedExpr == null || !isTenantValue(insertedExpr, tenant, restricted)) {
-                            throw SqlSource.error(source.path(), "Tenant INSERT into " + relation
-                                    + " must assign :tenantId (or a proven scan's tenant_id) to tenant_id; found "
-                                    + insertedExpr + ". Use SELECT :tenantId, ... or -- vev.scope: global");
+        if (planScan.hasModifyTable) {
+            try (var statement = connection.prepareStatement(MODIFIES)) {
+                statement.setString(1, plan);
+                try (var result = statement.executeQuery()) {
+                    while (result.next()) {
+                        String relation = result.getString(1);
+                        String alias = result.getString(2);
+                        String operation = result.getString(3);
+                        String conflictResolution = result.getString(4);
+                        String conflictFilter = result.getString(5);
+                        String arbiters = result.getString(6);
+                        String insertedExpr = result.getString(7);
+                        Boolean arbitersIncludeTenant = result.getObject(8, Boolean.class);
+                        if ("Insert".equals(operation)) {
+                            if (insertedExpr == null || !isTenantValue(insertedExpr, tenant, restricted)) {
+                                throw SqlSource.error(source.path(), "Tenant INSERT into " + relation
+                                        + " must assign :tenantId (or a proven scan's tenant_id) to tenant_id; found "
+                                        + insertedExpr + ". Use SELECT :tenantId, ... or -- vev.scope: global");
+                            }
                         }
-                    }
-                    if ("UPDATE".equals(conflictResolution)) {
-                        boolean safeArbiter = arbiters != null && !arbiters.equals("[]") && Boolean.TRUE.equals(arbitersIncludeTenant);
-                        boolean safeFilter = false;
-                        if (conflictFilter != null) {
-                            List<String> filterConjuncts = new ArrayList<>();
-                            conjuncts(conflictFilter, filterConjuncts);
-                            safeFilter = hasTenantEquality(alias + ".tenant_id", filterConjuncts, tenant, restricted);
+                        if ("UPDATE".equals(conflictResolution)) {
+                            boolean safeArbiter = arbiters != null && !arbiters.equals("[]") && Boolean.TRUE.equals(arbitersIncludeTenant);
+                            boolean safeFilter = false;
+                            if (conflictFilter != null) {
+                                List<String> filterConjuncts = new ArrayList<>();
+                                conjuncts(conflictFilter, filterConjuncts);
+                                safeFilter = hasTenantEquality(alias + ".tenant_id", filterConjuncts, tenant, restricted);
+                            }
+                            if (!safeArbiter && !safeFilter) {
+                                throw SqlSource.error(source.path(), "Tenant ON CONFLICT DO UPDATE on " + relation
+                                        + " must use a conflict index containing tenant_id or filter "
+                                        + alias + ".tenant_id = :tenantId");
+                            }
                         }
-                        if (!safeArbiter && !safeFilter) {
-                            throw SqlSource.error(source.path(), "Tenant ON CONFLICT DO UPDATE on " + relation
-                                    + " must use a conflict index containing tenant_id or filter "
-                                    + alias + ".tenant_id = :tenantId");
+                        if (("Update".equals(operation) || "Merge".equals(operation) || "UPDATE".equals(conflictResolution))
+                                && reassignsTenantId(source.tokens())) {
+                            throw SqlSource.error(source.path(), "Tenant mutation on " + relation
+                                    + " must not reassign tenant_id; use -- vev.scope: global for cross-tenant changes");
                         }
-                    }
-                    if (("Update".equals(operation) || "Merge".equals(operation) || "UPDATE".equals(conflictResolution))
-                            && reassignsTenantId(source.tokens())) {
-                        throw SqlSource.error(source.path(), "Tenant mutation on " + relation
-                                + " must not reassign tenant_id; use -- vev.scope: global for cross-tenant changes");
                     }
                 }
             }
@@ -319,7 +327,8 @@ final class TenantScans {
         return e.length() - 1;
     }
 
-    private record PlanScan(Set<TableUsage.Relation> relations, boolean hasWriteOrLock) {}
+    record PlanScan(Set<TableUsage.Relation> relations, boolean hasWriteOrLock,
+                    boolean hasNonModifyRelation, boolean hasModifyTable) {}
 
     /**
      * Scans PostgreSQL's {@code EXPLAIN (FORMAT JSON)} document in-process to collect every
@@ -329,7 +338,8 @@ final class TenantScans {
     static PlanScan scanPlanJson(String json) {
         var scanner = new JsonPlanScanner(json);
         scanner.scanValue();
-        return new PlanScan(scanner.relations, scanner.hasWriteOrLock);
+        return new PlanScan(scanner.relations, scanner.hasWriteOrLock,
+                scanner.hasNonModifyRelation, scanner.hasModifyTable);
     }
 
     private static final class JsonPlanScanner {
@@ -337,6 +347,8 @@ final class TenantScans {
         private int pos;
         final Set<TableUsage.Relation> relations = new java.util.TreeSet<>();
         boolean hasWriteOrLock;
+        boolean hasNonModifyRelation;
+        boolean hasModifyTable;
 
         JsonPlanScanner(String json) { this.json = json; }
 
@@ -389,6 +401,10 @@ final class TenantScans {
             }
             if (schema != null && relationName != null) {
                 relations.add(new TableUsage.Relation(schema, relationName));
+            }
+            if (relationName != null && nodeType != null) {
+                if ("ModifyTable".equals(nodeType)) hasModifyTable = true;
+                else hasNonModifyRelation = true;
             }
             if ("ModifyTable".equals(nodeType) || "LockRows".equals(nodeType)) {
                 hasWriteOrLock = true;

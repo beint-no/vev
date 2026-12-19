@@ -61,7 +61,7 @@ nullability, arrays, tenant isolation, constraints, concurrent writes and failur
 Write coverage includes old/new RETURNING values, triggers, generated columns,
 nullable upserts, concurrent first saves, optimistic conflicts, serialization/deadlock SQLSTATE,
 lock timeouts, read-only enforcement, savepoints and rollback after decoding failures.
-Generated binding lambdas execute at their JVM slot boundaries; oversized inputs fail generation.
+Generated query methods execute at their JVM slot boundaries; oversized inputs fail generation.
 Single-query file tests reject additional statements and query contracts, including
 markers after terminated SQL. Quoted/commented markers remain SQL text. Tests cover
 unknown/duplicate directives, SQLSTATE diagnostics, stable generation and stale output removal.
